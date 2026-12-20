@@ -1,0 +1,43 @@
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.venv/
+venv/
+.env
+
+# Blender and OS cruft
+*.blend1
+*.blend2
+.DS_Store
+Thumbs.db
+
+# Editors
+.idea/
+.vscode/
+
+# Desktop dependencies and build output
+desktop/node_modules/
+desktop/.venv/
+desktop/build/
+desktop/release/
+desktop/dist/
+desktop/src-tauri/target/
+
+# ML artifacts and private data. Small docs and configs stay tracked; weights,
+# run outputs, datasets and private voice recordings never enter git.
+ml/**/checkpoints/
+ml/**/runs/
+ml/datasets/raw/
+ml/datasets/processed/
+ml/datasets/cache/
+assets/audio/private/
+*.pth
+*.pt
+*.onnx
+*.ckpt
+*.safetensors
+*.log
