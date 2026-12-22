@@ -32,3 +32,11 @@ The initial recording is segmented into 32 kHz mono WAV clips and a
 uses PCM audio chunks and sample-based viseme cues. The first local test phrase
 is generated through the GPT-SoVITS API; phoneme alignment and the desktop
 bridge follow once the voice quality is reviewed.
+
+The app-facing local inference service is written in Go under
+`ml/voice/inference/service/`. It owns the loopback API and supervises a
+persistent Python worker in the isolated GPT-SoVITS environment. The worker
+loads only the fine-tuned `mabel` profile and streams PCM chunks over private
+JSONL IPC. Missing fine-tuned weights fail startup rather than falling back to
+a preset. Viseme events remain unavailable until a phoneme aligner is
+integrated.
