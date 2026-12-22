@@ -8,41 +8,36 @@ from mascot.shared.naming.identity import DATA_PREFIX
 CAMERA_NAME = "Mascot_Camera"
 CAMERA_DATA_NAME = DATA_PREFIX + "CameraData"
 
-# The sketch is drawn in a gentle three-quarter view from the viewer's left,
-# so the near left ear and eye read larger. Orthographic projection keeps the
-# icon flat and sticker-like, while the -14 degree azimuth gives enough turn
-# to show the ear and antenna depth without turning the face away. The small
-# 8 degree downward tilt reveals the top of the head and lets the floor fill
-# the frame behind the character with no visible horizon.
-CAMERA_AZIMUTH_DEGREES = -14.0
-CAMERA_ELEVATION_DEGREES = 8.0
-CAMERA_DISTANCE = 10.0
-CAMERA_TARGET = (-0.02, 0.0, 1.30)
-CAMERA_ORTHO_SCALE = 3.0
-CAMERA_CLIP_START = 0.1
-CAMERA_CLIP_END = 60.0
+# Front-on portrait framing keeps both halves of the face equally visible while
+# the slight downward tilt still shows the crown and nose bridge. Ortho
+# projection preserves the character-sheet look without adding perspective
+# distortion to the jaw.
+CAMERA_AZIMUTH_DEGREES = 0.0
+CAMERA_ELEVATION_DEGREES = 3.0
+CAMERA_DISTANCE = 5.0
+CAMERA_TARGET = (0.0, 0.0, 0.46)
+CAMERA_ORTHO_SCALE = 0.90
+CAMERA_CLIP_START = 0.05
+CAMERA_CLIP_END = 20.0
 
-# Square 1080 output matches an app-icon export. Framing is controlled by the
-# orthographic scale, not the distance or resolution, so the character keeps
-# the same proportions at any output size.
+# Square 1080 output matches an app-icon and character-portrait export.
 RENDER_RESOLUTION_X = 1080
 RENDER_RESOLUTION_Y = 1080
 RENDER_PERCENTAGE = 100
 
-# AgX with medium-high contrast is available throughout Blender 4.x. A small
-# positive exposure lifts the off-white materials and near-white backdrop to
-# the bright, clean range of the reference while AgX rolls highlights off so
-# the head does not clip. The orange eyes and charcoal ink stay saturated.
+# AgX with medium-high contrast is available throughout Blender 4.x. Neutral
+# exposure preserves the calibrated skin ramp and lip depth while keeping the
+# brighter blue-gray backdrop from overpowering the black hair.
 VIEW_TRANSFORM = "AgX"
 VIEW_LOOK = "AgX - Medium High Contrast"
-VIEW_EXPOSURE = 0.10
+VIEW_EXPOSURE = 0.0
 
 
-# Camera position is derived from azimuth, elevation and distance so the view
-# can be retuned by changing one angle instead of hand-editing XYZ values.
-# Parenting to PetRoot keeps the camera locked to the whole icon rig, and
-# assigning scene.camera makes F12 render this view without extra setup.
-def create_icon_camera(scene, collection, root):
+# Camera position derives from azimuth, elevation and distance so composition
+# can be retuned from angles instead of hand-edited coordinates. Parenting to
+# MaeFemi keeps framing locked when the portrait rig is moved, and assigning
+# scene.camera makes F12 render this view immediately.
+def create_portrait_camera(scene, collection, root):
     camera_data = bpy.data.cameras.new(CAMERA_DATA_NAME)
     camera_data.type = "ORTHO"
     camera_data.ortho_scale = CAMERA_ORTHO_SCALE

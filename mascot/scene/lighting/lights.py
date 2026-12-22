@@ -3,25 +3,24 @@ from mathutils import Vector
 
 from mascot.shared.naming.identity import DATA_PREFIX
 
-# Studio setup for a white character: a warm key from upper front-left models
-# the head and torso and casts the soft floor shadow, a cool fill from the
-# right opens the shadow side, and a rear rim separates the white silhouette
-# from the pale backdrop. Disk shapes give round highlights on the glossy
-# orange eyes. Short labels are paired with the Mascot_ prefix below so object
-# and light-data names stay distinct.
+# Portrait lighting tuned for fair warm-brown skin, blue eyes and black hair. The
+# warm key from upper front-left shapes the face and adds eye catchlights; the
+# lower right fill opens the jaw shadow; the rear rim separates dark hair from
+# the slate backdrop. Disk shapes keep highlights round and soft. Energies are
+# much lower than a full-scene setup because this bust is only 0.74 units tall
+# and the lights sit about two units away.
 LIGHT_SPECS = (
-    ("KeyLight", (-3.2, -4.4, 5.2), 600.0, 4.0, (1.00, 0.96, 0.90)),
-    ("FillLight", (4.0, -2.8, 2.8), 240.0, 5.0, (0.84, 0.91, 1.00)),
-    ("RimLight", (2.2, 3.4, 4.4), 360.0, 3.5, (0.88, 0.92, 1.00)),
+    ("KeyLight", (-1.10, -1.80, 1.70), 120.0, 1.70, (1.00, 0.95, 0.90)),
+    ("FillLight", (1.50, -1.30, 0.90), 55.0, 2.00, (0.86, 0.92, 1.00)),
+    ("RimLight", (0.80, 1.40, 1.50), 130.0, 1.50, (0.90, 0.94, 1.00)),
 )
-LIGHT_TARGET = (0.0, 0.0, 1.25)
+LIGHT_TARGET = (0.0, 0.0, 0.455)
 
 
-# Every light is parented to PetRoot along with the character, floor and
-# camera, keeping one transform root for the whole icon rig. Moving PetRoot
-# therefore moves the stage with the mascot instead of changing the lighting
-# or framing. Prefixed light datablock names let rerun cleanup remove orphaned
-# lights without touching unrelated lights in the file.
+# Every light parents to MaeFemi along with the character and camera, giving
+# the portrait one transform root. Moving the root carries the studio with the
+# character and leaves light ratios unchanged. Prefixed light datablock names
+# let rerun cleanup remove orphaned lights without touching unrelated lights.
 def create_studio_lights(collection, root):
     target = Vector(LIGHT_TARGET)
     created = []

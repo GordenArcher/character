@@ -3,12 +3,12 @@ import bpy
 from mascot.shared.naming.identity import COLLECTION_NAME, DATA_PREFIX
 
 
-# The generator is meant to be run repeatedly while tuning proportions.
+# The generator is meant to be run repeatedly while tuning the portrait.
 # Removing only its own collection keeps unrelated scene objects untouched,
-# which now includes the generated floor, camera and lights as well as the
-# character meshes. Zero-user data with our prefix is cleared too: Blender
-# keeps orphan datablocks alive until purge, and without this a second run
-# would inherit .001 suffix names even though visible objects were replaced.
+# which includes the generated camera and lights as well as the head, eye and
+# hair meshes. Zero-user data with our prefix is cleared too: Blender keeps
+# orphan datablocks alive until purge, and without this a second run would
+# inherit .001 suffix names even though visible objects were replaced.
 def clear_previous_build():
     old_collection = bpy.data.collections.get(COLLECTION_NAME)
     if old_collection is not None:

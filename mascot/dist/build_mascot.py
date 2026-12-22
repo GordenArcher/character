@@ -3,753 +3,3271 @@
 #
 # Paste into Blender 4.x's Scripting tab and press Run Script (Alt+P).
 
-from math import cos, pi, sin
+from math import acos, cos, degrees, pi, sin, sqrt
+from math import cos, pi, sin, sqrt
 from math import cos, radians, sin
-from math import sqrt
+from math import exp
+from random import Random
+import base64
+import json
+import zlib
 
 from mathutils import Vector
 import bpy
 
-# Source: mascot.body.layout.proportions
-# Proportions follow the current mascot reference: the head is roughly twice as
-# wide as the torso, the torso is a soft egg that overlaps the head with no
-# neck, arms are thin rounded tubes hanging beside the belly, and short feet
-# peek out under the body. Dimensions are world units with the feet at z=0 so
-# PetRoot stays on the ground plane.
-TORSO_NAME = "Body"
-TORSO_CENTER = (0.0, 0.0, 0.74)
-TORSO_RADII = (0.40, 0.30, 0.50)
-TORSO_SEGMENTS = 48
-TORSO_RINGS = 28
+# Source: mascot.shared.color.linear
+# Palette swatches are written as sRGB hex like CSS colors, but Blender shader
+# sockets expect scene-linear values. Converting in one place keeps the hex
+# constants predictable in both viewport and render.
+def srgb_channel_to_linear(value):
+    if value <= 0.04045:
+        return value / 12.92
+    return ((value + 0.055) / 1.055) ** 2.4
 
-# The arm starts inside the shoulder (x=0.30) so the tube root is hidden in the
-# torso, swings outward to clear the belly, then bends slightly forward into a
-# rounded hand. Radius multipliers thin the shoulder and hand while keeping the
-# forearm full, which avoids a sausage of constant width.
-ARM_NAMES = ("Arm_L", "Arm_R")
-HAND_NAMES = ("Hand_L", "Hand_R")
-ARM_BASE_RADIUS = 0.080
-ARM_POINTS_RIGHT = (
-    (0.30, 0.00, 1.00, 0.82),
-    (0.44, -0.02, 0.92, 1.00),
-    (0.50, -0.04, 0.72, 0.94),
-    (0.50, -0.06, 0.52, 0.96),
-    (0.45, -0.10, 0.40, 0.72),
-)
-
-# A separate ellipsoid hand caps each tube. A flat end cap on a tapered tube
-# looked like an open pipe from below; a hand ball matching the arm material
-# hides the cap and gives the soft mitten silhouette from the sketch. The tube
-# ends inside this ball, so only the rounded half shows.
-HAND_CENTER_RIGHT = (0.45, -0.10, 0.385)
-HAND_RADII = (0.084, 0.084, 0.090)
-HAND_SEGMENTS = 24
-HAND_RINGS = 16
-
-# Feet are single squashed ellipsoids: the top half disappears into the torso,
-# while the exposed lower half reads as a short leg plus rounded foot. Radii Z
-# equals center Z so the soles sit exactly on z=0 without needing a ground
-# clamp. Toes point slightly forward (-Y) like the sketch.
-LEG_NAMES = ("Leg_L", "Leg_R")
-LEG_CENTER_X = 0.185
-LEG_CENTER_Y = -0.04
-LEG_CENTER_Z = 0.185
-LEG_RADII = (0.155, 0.220, 0.185)
-LEG_SEGMENTS = 32
-LEG_RINGS = 20
+# Kept separate from the channel conversion so palette code only deals with
+# hex strings while tests can still exercise the transfer curve directly.
+def hex_to_linear_rgba(hex_color):
+    digits = hex_color.lstrip("#")
+    channels = [int(digits[i : i + 2], 16) / 255.0 for i in (0, 2, 4)]
+    return tuple(srgb_channel_to_linear(c) for c in channels) + (1.0,)
 
 # Source: mascot.shared.naming.identity
 # Object and datablock names live here because other capabilities depend on
-# them: materials prefix their datablocks for cleanup, the generator looks up
-# its collection for rerun replacement, and the root empty is the single
-# transform parent of the whole icon rig. The "Mascot_" prefix lets cleanup
-# remove only data this generator owns.
+# them: materials prefix datablocks for cleanup, the generator replaces its
+# own collection on rerun, and MaeFemi is the single transform parent of the
+# whole portrait rig. The "Mascot_" prefix lets cleanup remove only data this
+# generator owns.
 COLLECTION_NAME = "Mascot"
 DATA_PREFIX = "Mascot_"
-ROOT_NAME = "PetRoot"
-ROOT_DISPLAY_SIZE = 0.65
+ROOT_NAME = "MaeFemi"
+ROOT_DISPLAY_SIZE = 0.12
 
-# Source: mascot.shared.geometry.ellipsoid
-# Hand-built ellipsoid topology instead of bpy.ops primitives. Face needs to
-# append two eye ellipsoids into one mesh and address their vertex ranges by
-# index for shape keys, so the same append function feeds both the combined
-# Face mesh and standalone rounded parts such as the head, torso and feet.
-def append_uv_ellipsoid(
-    vertices, faces, material_slots, center, radii, segments, rings, material_slot=0
-):
-    cx, cy, cz = center
-    rx, ry, rz = radii
-    base_index = len(vertices)
+# Source: mascot.shared.palette.finish
+# Material finish values for the portrait. Skin sits around 0.40 roughness so
+# it catches broad soft highlights instead of looking wet; lips are glossier
+# and brows/lashes matte. Hair uses moderate roughness with no clear coat so
+# its many overlapping strands read as soft sheen rather than plastic. The
+# iris is the glossiest surface, while the eye white stays satin-glossy for a
+# clean catchlight. Cloth is nearly matte; the gold collar trim has a light
+# metal-like sheen only through lower roughness.
+SKIN_ROUGHNESS = 0.43
+SKIN_SPECULAR = 0.34
+SKIN_SUBSURFACE_WEIGHT = 0.07
+LIP_ROUGHNESS = 0.37
+LASH_ROUGHNESS = 0.52
+CLOTH_ROUGHNESS = 0.70
+COLLAR_ROUGHNESS = 0.45
+HAIR_ROUGHNESS = 0.62
+HAIR_SPECULAR = 0.16
+EARRING_ROUGHNESS = 0.22
+SCLERA_ROUGHNESS = 0.12
+SCLERA_COAT_WEIGHT = 0.50
+SCLERA_COAT_ROUGHNESS = 0.03
+IRIS_ROUGHNESS = 0.06
+IRIS_COAT_WEIGHT = 0.80
+IRIS_COAT_ROUGHNESS = 0.02
+GLINT_ROUGHNESS = 0.08
 
-    vertices.append((cx, cy, cz + rz))
+# Source: mascot.shared.palette.swatches
+# MaeFemi's skin ramp stays light and warm for a fair African complexion, with
+# muted rose blush and enough value separation to keep the face dimensional.
+# Near-black hair and teal/gold accents separate her silhouette from the cool
+# slate-blue studio background.
+COLOR_SKIN_SHADOW = "#8A604B"
+COLOR_SKIN_LIGHT = "#B78367"
+COLOR_SKIN_BLUSH = "#A96D64"
+COLOR_LIP_BERRY = "#70203A"
+COLOR_HAIR_BLACK = "#0E0D12"
+COLOR_LASH_BLACK = "#120F14"
+COLOR_BROW_BLACK = "#181217"
+COLOR_SCLERA = "#EDE7DE"
+COLOR_CLOTH_TEAL = "#1A5865"
+COLOR_COLLAR_GOLD = "#D7AE68"
+COLOR_EARRING_SILVER = "#C7CBD2"
+COLOR_EARRING_CZ = "#F2F4F7"
+COLOR_BACKDROP_BOTTOM = "#5F7089"
+COLOR_BACKDROP_TOP = "#B7C4D6"
+COLOR_AMBIENT_TINT = "#76859C"
+
+# Source: mascot.head.accessories.earrings
+EARRING_NAMES = ("Earring_L", "Earring_R")
+EARRING_MATERIAL_NAME = "Mat_Earring_Silver"
+EARRING_CZ_MATERIAL_NAME = "Mat_Earring_CZ"
+
+# The source head cage is uniformly scaled to twice its original size, so a
+# 12 mm mesh stud represents the 6 mm square CZ in the reference product.
+# Its front faces -Y, matching the portrait camera and the modeled ear lobes.
+EARRING_CENTER_X = 0.158
+EARRING_CENTER_Y = -0.024
+EARRING_CENTER_Z = 0.417
+EARRING_STUD_HALF_WIDTH = 0.006
+EARRING_TABLE_HALF_WIDTH = 0.0028
+EARRING_CULET_HALF_WIDTH = 0.0015
+EARRING_TABLE_Y = -0.006
+EARRING_GIRDLE_Y = -0.0035
+EARRING_BACK_Y = 0.0015
+EARRING_PRONG_OFFSET = 0.0054
+EARRING_PRONG_HALF_SIZE = 0.0007
+EARRING_PRONG_HALF_DEPTH = 0.0014
+
+# Silver prongs and a clear, lightly coated stone keep the stud close to the
+# reference instead of turning it into another large decorative hoop.
+def make_earring_material():
+    material = bpy.data.materials.new(DATA_PREFIX + EARRING_MATERIAL_NAME)
+    material.use_nodes = True
+    bsdf = material.node_tree.nodes.get("Principled BSDF")
+    bsdf.inputs["Base Color"].default_value = hex_to_linear_rgba(COLOR_EARRING_SILVER)
+    bsdf.inputs["Metallic"].default_value = 1.0
+    bsdf.inputs["Roughness"].default_value = EARRING_ROUGHNESS
+    bsdf.inputs["Specular IOR Level"].default_value = 0.5
+    return material
+
+# The bright neutral stone stays readable at portrait scale without relying on
+# transparency, which can disappear in Eevee and solid-mode previews.
+def make_earring_cz_material():
+    material = bpy.data.materials.new(DATA_PREFIX + EARRING_CZ_MATERIAL_NAME)
+    material.use_nodes = True
+    bsdf = material.node_tree.nodes.get("Principled BSDF")
+    bsdf.inputs["Base Color"].default_value = hex_to_linear_rgba(COLOR_EARRING_CZ)
+    bsdf.inputs["Metallic"].default_value = 0.05
+    bsdf.inputs["Roughness"].default_value = 0.10
+    bsdf.inputs["Coat Weight"].default_value = 0.35
+    bsdf.inputs["Coat Roughness"].default_value = 0.04
+    return material
+
+# Square-cut CZ faces are built as three nested square rings. The flat table,
+# crown and pavilion facets give the small stone real shape without a texture
+# map or a high-polygon gem primitive.
+def _append_cz(vertices, faces, material_indices):
+    rings = (
+        (EARRING_TABLE_Y, EARRING_TABLE_HALF_WIDTH),
+        (EARRING_GIRDLE_Y, EARRING_STUD_HALF_WIDTH),
+        (EARRING_BACK_Y, EARRING_CULET_HALF_WIDTH),
+    )
+    for y, half_width in rings:
+        vertices.extend(
+            (
+                (-half_width, y, -half_width),
+                (half_width, y, -half_width),
+                (half_width, y, half_width),
+                (-half_width, y, half_width),
+            )
+        )
+
+    faces.append((0, 1, 2, 3))
+    material_indices.append(1)
+    for ring_index in range(2):
+        front_start = ring_index * 4
+        back_start = front_start + 4
+        for corner in range(4):
+            next_corner = (corner + 1) % 4
+            faces.append(
+                (
+                    front_start + corner,
+                    back_start + corner,
+                    back_start + next_corner,
+                    front_start + next_corner,
+                )
+            )
+            material_indices.append(1)
+    faces.append((10, 9, 8, 11))
+    material_indices.append(1)
+
+# A compact square block acts as each corner claw. Appending these to the same
+# mesh keeps every stud as one inspectable object with silver and CZ material
+# slots, rather than a collection of tiny scene objects.
+def _append_prong(vertices, faces, material_indices, center_x, center_z):
+    half_size = EARRING_PRONG_HALF_SIZE
+    half_depth = EARRING_PRONG_HALF_DEPTH
+    center_y = EARRING_TABLE_Y - half_depth
+    base = len(vertices)
+    for x_sign, y_sign, z_sign in (
+        (-1, -1, -1),
+        (1, -1, -1),
+        (1, -1, 1),
+        (-1, -1, 1),
+        (-1, 1, -1),
+        (1, 1, -1),
+        (1, 1, 1),
+        (-1, 1, 1),
+    ):
+        vertices.append(
+            (
+                center_x + x_sign * half_size,
+                center_y + y_sign * half_depth,
+                center_z + z_sign * half_size,
+            )
+        )
+    faces.extend(
+        (
+            (base + 0, base + 3, base + 2, base + 1),
+            (base + 4, base + 5, base + 6, base + 7),
+            (base + 0, base + 1, base + 5, base + 4),
+            (base + 1, base + 2, base + 6, base + 5),
+            (base + 2, base + 3, base + 7, base + 6),
+            (base + 3, base + 0, base + 4, base + 7),
+        )
+    )
+    material_indices.extend((0, 0, 0, 0, 0, 0))
+
+# One square CZ mesh is mirrored to both lobes. Silver corner claws catch light
+# around the stone, while the small overall footprint leaves the ears visible
+# beside the fuller hair silhouette.
+def build_earrings(collection, root):
+    silver = make_earring_material()
+    cz = make_earring_cz_material()
+    earrings = []
+    for name, side in zip(EARRING_NAMES, (-1.0, 1.0)):
+        vertices = []
+        faces = []
+        material_indices = []
+        _append_cz(vertices, faces, material_indices)
+        for x_sign in (-1.0, 1.0):
+            for z_sign in (-1.0, 1.0):
+                _append_prong(
+                    vertices,
+                    faces,
+                    material_indices,
+                    x_sign * EARRING_PRONG_OFFSET,
+                    z_sign * EARRING_PRONG_OFFSET,
+                )
+
+        mesh = bpy.data.meshes.new(DATA_PREFIX + name + "Mesh")
+        mesh.from_pydata(vertices, [], faces)
+        mesh.materials.append(silver)
+        mesh.materials.append(cz)
+        for polygon, material_index in zip(mesh.polygons, material_indices):
+            polygon.material_index = material_index
+        mesh.update()
+
+        earring = bpy.data.objects.new(name, mesh)
+        collection.objects.link(earring)
+        earring.location = (
+            side * EARRING_CENTER_X,
+            EARRING_CENTER_Y,
+            EARRING_CENTER_Z,
+        )
+        earring.parent = root
+        earrings.append(earring)
+    return earrings
+
+# Source: mascot.head.base.shaping
+# Coordinates below match the normalized base head cage embedded in
+# mascot/shared/assets/head_mesh_data.py: face front is -Y, crown is z=0.742,
+# eyes sit near z=0.5146, lips near z=0.379 and the bust cuts off at z=0.
+# The CC0 cage already has real eye sockets, nose structure and lip volume.
+# MaeFemi's lower face needs more cheek and jaw width than the neutral cage
+# provides; the symmetric falloff below rounds both sides without moving the
+# centerline or pinching the chin.
+LIP_X = 0.052
+LIP_H = 0.029
+LIP_CZ = 0.379
+LIP_CORNER_LIFT = 0.004
+LIP_FRONT_GATE_START = -0.10
+LIP_FRONT_GATE_END = -0.17
+
+JAW_START_Z = 0.46
+JAW_END_Z = 0.27
+JAW_WIDTH_GAIN = 0.12
+CENTERLINE_TOLERANCE = 0.002
+SYMMETRY_PAIR_TOLERANCE = 0.005
+NOSE_X_SIGMA = 0.030
+NOSE_Z_CENTER = 0.44
+NOSE_Z_SIGMA = 0.036
+NOSE_NARROW = 0.12
+NOSE_RETRACT = 0.008
+LIP_PLUMB_FORWARD = 0.0045
+LIP_PLUMB_OUTWARD = 0.18
+
+# Shared smoothstep for pure-Python vertex shaping and hair placement. Node
+# materials use Blender's Map Range SMOOTHSTEP; this mirrors the same curve.
+def smoothstep(edge0, edge1, value):
+    t = max(0.0, min(1.0, (value - edge0) / (edge1 - edge0)))
+    return t * t * (3.0 - 2.0 * t)
+
+# Analytic lip mask used before the shader exists. It keeps lip plumping and
+# the painted lip color on the same soft superellipse, and the front gate stops
+# it from touching the back of the head where X/Z projections overlap.
+def lip_mask(x, y, z):
+    if y > LIP_FRONT_GATE_START:
+        return 0.0
+    normalized_x = abs(x) / LIP_X
+    if normalized_x >= 1.0:
+        return 0.0
+    center_z = LIP_CZ + LIP_CORNER_LIFT * normalized_x * normalized_x
+    value = 1.0 - (
+        normalized_x**2.4 + (abs(z - center_z) / LIP_H) ** 2.2
+    ) ** (1.0 / 2.2)
+    if value <= 0.0:
+        return 0.0
+    front = smoothstep(LIP_FRONT_GATE_END, LIP_FRONT_GATE_START, y)
+    return smoothstep(0.0, 0.16, value) * (1.0 - front)
+
+# The CC0 cage is mostly bilateral but keeps a few extra vertices along one
+# side of the center seam. Averaging close mirrored pairs and snapping those
+# seam points to X=0 removes the visible half-chin mismatch without rebuilding
+# the source topology or shifting facial landmarks.
+def _symmetrize_vertices(vertices):
+    shaped = list(vertices)
+    positive = [index for index, point in enumerate(shaped) if point[0] > CENTERLINE_TOLERANCE]
+    negative = [index for index, point in enumerate(shaped) if point[0] < -CENTERLINE_TOLERANCE]
+    centerline = [
+        index for index, point in enumerate(shaped) if abs(point[0]) <= CENTERLINE_TOLERANCE
+    ]
+
+    nearest_negative = {}
+    for positive_index in positive:
+        x, y, z = shaped[positive_index]
+        nearest_negative[positive_index] = min(
+            negative,
+            key=lambda index: (
+                (-x - shaped[index][0]) ** 2
+                + (y - shaped[index][1]) ** 2
+                + (z - shaped[index][2]) ** 2
+            ),
+        )
+
+    nearest_positive = {}
+    for negative_index in negative:
+        x, y, z = shaped[negative_index]
+        nearest_positive[negative_index] = min(
+            positive,
+            key=lambda index: (
+                (-x - shaped[index][0]) ** 2
+                + (y - shaped[index][1]) ** 2
+                + (z - shaped[index][2]) ** 2
+            ),
+        )
+
+    paired_positive = set()
+    paired_negative = set()
+    for positive_index, negative_index in nearest_negative.items():
+        if nearest_positive[negative_index] != positive_index:
+            continue
+        positive_point = shaped[positive_index]
+        negative_point = shaped[negative_index]
+        if (
+            (positive_point[0] + negative_point[0]) ** 2
+            + (positive_point[1] - negative_point[1]) ** 2
+            + (positive_point[2] - negative_point[2]) ** 2
+        ) > SYMMETRY_PAIR_TOLERANCE**2:
+            continue
+
+        half_width = (positive_point[0] - negative_point[0]) * 0.5
+        center_y = (positive_point[1] + negative_point[1]) * 0.5
+        center_z = (positive_point[2] + negative_point[2]) * 0.5
+        shaped[positive_index] = (half_width, center_y, center_z)
+        shaped[negative_index] = (-half_width, center_y, center_z)
+        paired_positive.add(positive_index)
+        paired_negative.add(negative_index)
+
+    unmatched_positive = [index for index in positive if index not in paired_positive]
+    unmatched_negative = [index for index in negative if index not in paired_negative]
+    candidates = []
+    for positive_index in unmatched_positive:
+        x, y, z = shaped[positive_index]
+        for negative_index in unmatched_negative:
+            opposite_x, opposite_y, opposite_z = shaped[negative_index]
+            distance_squared = (
+                (x + opposite_x) ** 2
+                + (y - opposite_y) ** 2
+                + (z - opposite_z) ** 2
+            )
+            if distance_squared <= SYMMETRY_PAIR_TOLERANCE**2:
+                candidates.append((distance_squared, positive_index, negative_index))
+
+    for _distance_squared, positive_index, negative_index in sorted(candidates):
+        if positive_index in paired_positive or negative_index in paired_negative:
+            continue
+        positive_point = shaped[positive_index]
+        negative_point = shaped[negative_index]
+        half_width = (positive_point[0] - negative_point[0]) * 0.5
+        center_y = (positive_point[1] + negative_point[1]) * 0.5
+        center_z = (positive_point[2] + negative_point[2]) * 0.5
+        shaped[positive_index] = (half_width, center_y, center_z)
+        shaped[negative_index] = (-half_width, center_y, center_z)
+        paired_positive.add(positive_index)
+        paired_negative.add(negative_index)
+
+    for index in centerline:
+        _, y, z = shaped[index]
+        shaped[index] = (0.0, y, z)
+    return shaped
+
+# Deforms the neutral CC0 cage into MaeFemi's face. Every move is weighted by
+# smooth Gaussian or smoothstep falloffs so neighboring regions blend without
+# pinching. The final mirror pass removes source-cage asymmetry that otherwise
+# makes the two sides of the chin read as different shapes.
+def feminize_vertices(vertices):
+    shaped = []
+    for x, y, z in vertices:
+        jaw_weight = smoothstep(JAW_START_Z, JAW_END_Z, z) if z < JAW_START_Z else 0.0
+        x *= 1.0 + JAW_WIDTH_GAIN * jaw_weight
+
+        front_weight = smoothstep(-0.14, -0.20, y)
+        nose_weight = (
+            exp(-((x / NOSE_X_SIGMA) ** 2))
+            * exp(-(((z - NOSE_Z_CENTER) / NOSE_Z_SIGMA) ** 2))
+            * front_weight
+        )
+        x *= 1.0 - NOSE_NARROW * nose_weight
+        y += NOSE_RETRACT * nose_weight
+
+        lip_weight = lip_mask(x, y, z)
+        if lip_weight > 0.0:
+            y -= LIP_PLUMB_FORWARD * lip_weight
+            z += LIP_PLUMB_OUTWARD * (z - LIP_CZ) * lip_weight
+
+        shaped.append((x, y, z))
+    return _symmetrize_vertices(shaped)
+
+# Source: mascot.shared.assets.head_mesh_data
+# Base head topology: "Human Base Meshes" asset bundle v1.4.1 by Blender Studio
+# and community contributors, released CC0 (public domain).
+# https://download.blender.org/demo/asset-bundles/human-base-meshes/
+#
+# The "Head (Animation) - Realistic" cage was normalized to MaeFemi portrait
+# coordinates (head center on X, bust bottom at z=0, uniform 2x scale), rounded
+# to five decimals, and encoded as zlib-compressed JSON {v: vertices, f: faces}
+# in base85. Keeping the cage compressed in-source lets the bundle stay a
+# single pasteable Blender script without shipping a 50 MB asset blend.
+
+HEAD_MESH_B85 = """
+c-myWNw($6jx078weQ#Ry3kbqQd3h<N0XO>R$#};R=y10%|klfQ5Xz{|L_0!fB%pF>wo|6|5g6avRdo^z5h{1ulv99f6iG;|G)qHuFbQ)OKo0W
+x?7j}8F8)LTUK1_y$)VmrJwJ2Yq#%reblSpt#)y(v>Mk&ZT@q;@9*0CALF|=@6ok_TaG!tTaH`xvvC$~+1EYaW0t8)yW)=RG+rut%CYd?6+aq#
+`&X+DT&nkbx6$|VHU6<OE8hFG?FXrN$Wq#Osrkjq#7iG8NcB$&{?w`qzgbtm8t>Lvj#>Km7;mw4?L7$AWB0~K)IIyDSdMe<cWGQLRbK}W(o3DV
+wtQ*xW54D9F14*E>6;s&cC3ECJ)fj-K~~3tjIED0+Qsim#bUMFy!`vmnzXsRkagmBt9|?6J?-{mcD&tOWn$kozj$l-+T-9A`ul^t_MQZfISRkq
+%4=tFRqCj?=D*i&#qZv|aqVX{EBEr-mH6Jvmj)NQ?0WF#Ua@}m=Bk{IH?Q7a@2K$T%x_idEq=W{xmVi!zIl6V=SSg+&4r`W`p~nqUAR{cj&U2_
+D{b)b7k-1G@6$RDajzG5ob%?d@Uzx&h~FE`{A-(w!ru*Fd+W;s60Z{1+VUQoTCul^csm=Ew-sqn7OvI0b3+Uoly6PmBl*4Wy<8JqS$^xuP4rC1
+_jTet=vo_-OM<WZ_PpP%&doK!W~lzC?@cC`<hwAse>7L+f^6Jy<io!`%LVD*S*_DA{T76aMJrVO{A;cQ<2$%ZYMz}@xr65YZuwp#Ekoh8ii7pm
+D8CKv`K(R-R`Tsm?}c5tP4?!szH%?n++3_z$*tfm^j;5tuFbzcYpvih-~0aEu<xGVo0mEA%ncr%uvc+yFCQ$K<~qK&dyY&$Tkq+xViVTpZJ?D-
+qH}kBZ$9p^<sS8HxvTqK`&rFJ8$6$V{H`^h<NnScR&0G<b=-2&6mb*njawFbo@a@8ux|Y><vxG^Li=1M?wAJUZEdVqTjRU5OG`t<9fqA!(uef7
+7IasuVwsEn+Ink;^;$gP{^0MhbAK&9N4LE{jUEfGXPkZPRQu(%dT}jR@*OoA?%2F>Ezj!Pv)n{;@mfotMOW9>o!_-*oztJ;@6|KEuXC1t&--4y
+R=Cb3-=WYimDr(iZF+;fL(P~6=Bt$BRoRUTw!e)sTVA?+yVx(^AM=AeYt4vf7c5F&88q<p#D0ux`{uPm7c%N+z}~scEqfNWUdQwAb<*c@xxSP7
+{Ip%?Sd0SeXJB6>(``@|Kfv3;4GUQ_QsUowXSU-A<a2CnuX4}DwS8>B-lFh0(rCPA(Y4KhV)cTLdV3l^9l3}Hu^C1laTzJR-S$p@dzgFZ;xz6#
+X9lYZi6+)-{=~mLAq^(@t)+dz+x_>~NWIUq{aGhhvn-y2k=JO6A|~P)_gAISczXzsa*y58++48OF`pB0h_c7ziF_^w8_YZQU6YOC$?D#hd+5|n
+*tYiuIt9DaX?5+d;Xl`Co!h~lwTW7nul808OL=^(*6xa_VJy#kBwc&9fi?>J%NN2;;lSaBFMRa+AFaptqkFw6-yYdqMg$qfH+;5)=j~$u+~Ff|
+8u#*BTkP{=_i;J{*%zPTd<-9|Bg6JgEv`LNo%f_YU)rzsa;G$|$X<(|Mt|>}Sq9FR#&XSEe?}V5w$q;2`LDO)JaZlIH*dPYR(a;WYtK>pIU{W1
+?*;<(mCre8HRhf;$9MSs&f%IBc+Tl$?lOmZ3(QaFr@W1OOE2)2&c7;Lu(5eK{0+`%GEuZOb_8eeT8Y^D`>ys^TYv7YH=blW$lV=#IZhmdmkb$p
+=aECs^Gw#w9Y)i(5L-S&sNHwur{_X!S!TXB-OjiOW1l0^E$>p0{;ncc(jD(+kl5SdL;9oM#TUoBy<ZjIu`{519}W-Ma?f67N^ghamZRo=W=^2E
+^SyZUz8rk<UGbF1e{a)?zx7&Ju$yQ>tvZqjHJ)YEV-_vf{|M9H;j{-taBoNO?!!v}E#BJry>Hd_Dh%#@{_o*?x6v7k7wz-sifGVR!84BOZTYTp
+y$0?%95}y!p?_@1EYq;<Ei1M8=Vl(`(j3F%mcOutqSeSuzi8F#b*?Nr^TRwl?J|Nd$WB@wkh^>wk?3`Qo7`TbG9CT-8Pn017$W6dc8<Bf-j~O<
+dUAhpP3~aw=#=yAFU1T%UfNhA_m^HAPw6;z-NutTD_*YHS`LP!5tmISzy51$DI{eg?yqySQDUJ0GuXRaWvXMqSoZFS;WkI42iNk1+kEkS1getu
+i}wC(A`odb29wSgkpg9yj_#lR8VX2(hV=4dzphX?!VCs&7GtxwVwX0(BvQ5L3-)Frm_D*8{wi4Mp7H8wviIC8FXg)F2Z^vOSg;q%@BiT=PbFOC
+{r7w%;|Utt_c=%UNTM$V(8Ujy_3}RE)rb?{J#$@T-WFfst_(yN0+fQs?9)NkYK|O$xV=|*UN8=q?3~KP(|>LrVGuBVz2~)|uwr4C{Q#cN5pl`F
+kH)oS8}K49p4hT*?b;*kR^<`!oU?c<?ZO<t!Mna|8Cml*KMRFhZd>+u@ECC*s*5k=Wnq5&oD1IWcyqoJ;J~2~j&rtDwKuWH0zA|m4>RuBc!K=t
+UWiXCc8F{mUsV!ciBJR@;V6E{hye!*kjs&}(96Au9nXx^nf7q6j~~#Mrw$SD+d@C-YMt6bKzp7|=C#6I`LgtHd-XjXAJ<-a4JpIB=F{_xLdP|L
+iG447*48(k<!;<EfviJkaDkY|B}0P3_RcN5qtEzDa&hhDl(;r~f^BpaZ-4jiT2HXI)2{E)@b@xadWMqM`j;I)(=hXQ`g<L3w~qbpGZVaqU%eyi
+)W7>l@T=}Sc5c^~A$<?|a#F)bm#DxQAE?$>`GK97^PKaA8}EiYKLHKcZAI6nKOMgKGf^9t>?4c(=S6=1yn<t?_%68i*^F3{<DUWfZ>2Rn<w<0z
+GAMd}l-Cj>DnPj!Ftzsua-T4UeEVx+qoi4Qj)FVo41Bp#axIA_T$F&qs3)9AgyPhyFXyk?Xue)l#m7ucN*U7~pXGjkFX7{Q_zLqotnm)j%d&Y!
+fO<qtCzlNOd>O@eTHif;exT0Z6+X+gnXQb_p5OjLt$3E^Yl~|Z1%mII|K5<jd9H@<_X7pd%sv~0eS5qkMx~t%=;gci12(D@bc#+w7Iivz+56qW
+I~cLLM6+Iwj!(3mPPIvI_u^$PSx*De`07Bq-s{~oW3-E>e+g*(xt%qN#&fdxC|O@xI$obciye`e&*f3xn|YC6ZV*e^Wg&G~S-9Ce&70P{WGvh_
+(T%ONBF$gF`Upc<cNW(4=k~=dd!k6K%XkpStBF2ch6fwQ_FXe5au|#}BZga!^n;cD=ai1*VP`V`JO^)yy5Ku!4*V7$WdlH)HPN~k(y`vNnEnhK
+>Aqxam4Dj()8ZUH<g*uE6FtYmtNkWFO_hN*Sz$5ae)ZZ5&blN<xr9aR!!UAYIw-Tgne6_An1tgPWkoSrSBRAMjw{FZa>@j6){g3SM7}p)dM{SS
+immz?+9L%i^7FKg$m!`8le%=Ciw|-NSFw&v8))wr(@SR*FLR{PYu|agcV+N6<r^<EStImUtFf7HXW=DWmllz0pIOf!KD^Iia_I%0bQ1M6?zrU*
+QgulsIImPCfO-mYo)=}-%$4{cxb)mX=7Cy|J-AJMVqR|R@;08)DaiXSI@gtlFay17@6O7~8HowXG9h4i*G@v;S0@d-IAZ*K13o3P^cUx5)+SDZ
+%3Jef>05?(5`1}^ElUjga)gM^O}~O5q_zD88e!Xy0}Xt+C^ddaRv(T!TSJMl)%*FC_d7$!t;$#JFAyK?CqOCKDerR*{4SH(MtrpeM2TxY1CcZH
+IRTCLp9*m0V-j$C!Jk9fg~0RuH>jDtus^TSOBX=1E%#+5Xx><k8r9DBy*T5c^L>Qp%j~JzM#kMLPSy)NniuSB{y78_qb=2(>I-?1g7l8k#k-NN
+y`=}B@I{%}M_boev3W5xGUu&`?s<0Xqi0O;eO98cQ@oecPz8RkaMFQetJLqWy{}X<(cl5X3$%NG&Oh?z$O<~XxZ(Sbpsf`E8{<XYyyM#oJjrh@
+<Jxk?roMN<Yrm)=9%Mxv>NIvwLQ9Bg-s5M{5*F+Q65pSDTh{yQMTU&M5J!wr@&)LI@5U*x<2%f}-q!-^pKkqg*>w4xNW4GyEzFbV#&aAy#Yz%H
+i*opPZ6y_D^rdk7d&qPAkd1+VD~gSq9l_h++_8<xkau3?ro@GF(%Q3Z(F!;!J%R#X>q7zA_t{Evs^0o{q9mWqSj$z{XNj2-^g+;kJ0P2juJPam
+jAOKLOvNR0F@#OJ5}noBU&zwq8z*r`sM+@<Z`Hj?2r};b(S647My{;M)JeM7GtpO%zZrXwO){Q2^^yqu+V}Evuf)EE(Y=5C*Zc-&LcA7&*fsZ^
+K-mj0>RF7FX1i}~g>UPPG?gz9nzSZgoo&36B&+acT(AK!Y%ddXlsdR8dtJ=Dn(HSDT##0d%mG)^*J&`!b7cU#7+Rf;dgh$=#&@#DuvtD$a8i}+
+cklt@9Hkyn=4X`D$ZBhu9nu3{pcZ2%mEpN_+MqRID650K%KAxD9r|qs2mAuX-T|-74qXyo4C>EWN{o$@3cQ<e1d(;w8y_+qE?zHE7S|>e10ql8
+Yh;1(9=$n|%C}(2Az;@30+R33MY+TYHLcg_6;;NcM^R~S-@&jg!L-Se)4~3#36ho!C%(P@{HV>IfslPrQBEf2ssdi_U{zlrX??q%SoLl!c$|z#
+>0921L2&kBU7HmCt~VAujFLvJpPm4LeRH%F96+LQ&-H>4r@yA8KY|LNaLzU(I7PkVJ?(ePmlilC?c^TrgP8i}8M#V7CPQFXAK%L{f$i{D^JJ~9
+Utwn4(UG+omC^3INGV@nlo$hG*Ve&Hdf~)QXp%?rb`;@%_%c@~8L3sj>9G{Ak}FrQIWcF8{fPwc?w@J_Q|UG~eSxDIf$;A{qBx&$Mjv-8Qu+?h
+>9$d`9=&!G^pFVy%{qaHojlE>V|*`uH4{zSj6o`PR}TiSoiU@wNGZQ-#c1u^OL6)am-XR~^PZdO&{)6%cJ&+FA?gtlwli#{j!fwu$f6ReS$8WX
+#tu5$N1!-igL`>?PW!xQnaBNVX3v+mOwCynUqGAI`<E>G2|vZLS~bhteei=H&=y`a)_$OLCOw-ld*<L*X$F$fgy-H~V(M}y%3|9gLlJ*?iDzo7
+_k4khJPkyFZ5*_|L~N?aGl;6#=T6tmF0)^!ApI7Fzk{ro=A&8^P?W7BcYTa`&%s*Z%9C0IpMKUpL)_=F2;^QAJ74}`uOuE#<XPW?td>=yD)fq}
+#1D3|#H#vgtdYQP+mjc$9;Kw8duc!1V$mvZ`SQ6JB09*rg*?X>IDXGEe?1ndvd_IB!TQPI=hCy_+B>}aPkH!-QV9KP;$D-*v`cvL?XLuD6ejMA
+FgMfOKyLXc6TkD%j_ohN(>c7=D?!kxw|<MclA}6BXt=Gg?)AeuW;PUbG3;nZgU=MhrVKzY<GHM!yglxR@)^vR9%Q)DbbOcx?)<R53I%Nou~f}6
+Nf-Qb$gHaQEGn2ii%E9z$mm}o6U*PxW8e?81W}MSmf&e`jHc+wNBWmOoXUbt_dcxu++ppgeud?TOPzk*K}$<(dd^Ai_aZE?fR-fVB*^hZ1sZb8
+%wRfc=r80&cJ{19a+aA91=Sdj@{`IET)N0oo=I@H{?=KUClHEf@$#G#O#rqxdhVm4{1H3l*}Kebm_o8_G4I*wwW^C>9Y)yZA#LVC3KoXZc8WOH
++~Cr^kSeRLgpdLgh6&h7783LI7F=7dI7f9>k?Ciuez*i<(GJUW1k3Yp_rzr(?yXz0RJHpqJoXEj(y7sYce3TXQI=<G)dn$fZJ1$P)l#x13f$2?
+VX%%k-f4(bRw78d$#k&JyAsDMbl7(S&rQqToyXV8qO2Wuos2Lq62ck10Z!0Z{;CTlwf#fuZ`_$(*~oPw{LUM%bp+-8X7Iz$3WD(qJF;k@;=@IK
+IIyhDMfi|l;sj84GW%5U2}1Tr$h@+@AQ}d+!xF2GI26}t!{$z&J=d~TRN7zW;6iC54J3+Rjr86BL8cFyAb^(SNLM+$HbF&CFyh-F_&|v5_O{(0
+v^Y^r+=w#s-N~j8FbF1~C5QbKMW<h!|I&r^17PyQ9#nK4CfBB#OvUTPIS}ShRTg+34=j+A5!_*#ygJz`CQAi*QY|GY@7o5v@S&+hN5XkYID(`M
+B=XrNbh|>+;j+<nyzZ7U{H?Z~gQ<t$-2gG#OA@?VTTld|AD_5Jibrf07>4T5x~T+wQTu+|%R8ZnV!*=P$dZ_D`D{&tiAsF+x^y3Rd`Vw+5EQX#
+KP>JA%s&{nklu-S>3vQg0d}D^5;=llkf2mmh7V(Te|iAbw)3{>cZQR-znC5$U|HiCx|t!Xb^*{a_aoH+v1rkO=q!^pstU?4Ne19{%o(rM#6&vy
+>n^QlMYkwYIHxyj5S=y9AcufPuzFTidG<?fu;|$_(iNRu(B1<BG?a3*^V$Y};b^_A!Sd1UpBH=?g)7R>{_qSVjqh3PdAo`0%<oejWfc{_?j~B2
+eP+)AF!33mzj~f?W|@JOW{=NFv|mPi;h}oQ_DiOoF*$z;U@)YsXYavfY&O7iTHWN37frAi3pM?fb&{8^&{01R^g-j*sQF-z>Dx@Vl3$e2^3eG}
+m*Wduz14}|M|8OXLu8#~+E3%2FNMuxP(>WsNHDWohHa|{ese`a?kiVC%P-n{7IY^_tUiYZg4bI=BSDk7RFoxwq_#AaOlRM=VvW6|q2v~7EX|)R
+y;Sm`UKp=d8U4Azs^I%8jcI)OLGc7;A-B01A4fSw>;m-BWFU1^Y2160%jt0Z3NHz=4;jI(%cz$7`M;HA*|k+(MZIvW%x$))uNyVgXWD#L&$udy
+10<T6Gc4Q7%a)ivfBJ94#`vCb4jZs33-*?z0;HHpZc}2tP(8lc38Z$|gObPFQZ-RXu@Yev-?{ps(jE7NPE?3~x-J-#o`TMnn+4sMC-UtM@{sdG
+i|Zt+o&i_f#`%eX^$`v~c}*~wSAfRf?BQA}V{f)VUH3WGI4lg?_P?R!`vB)3p2l-8$rPY#2Nw6zjchIAUO-at4wb>ZslMX7z%SkzdZ~Kf3W@^r
+#iJ)lV=OdGAUf}h>?|0Fh=y!6tJp6VqkBY?_Lx6pxnZ19l&g^*gjDByQR4cCQKq69AaxfsUoK9cRMDdyckv4>5v~Tvj4Nr$!K|heCpl^)$5vp;
+2J|<6+G}UR0-r0ZnJ#?%O!ytt)M^4<<vQI)VAHa6+$#a3vypX{Y{hC*&<t|6fY~yo=97R)SF)(AEaSOLq-7-uz3=bxqz-T=-v`g%iI2I#$9$f|
+;n!02exPI?A&#tNA>sdA<l-;Dt}bGWZQ9j>YH!w+U{#ddM*rbXS2e?bX?h<e5oESAsO=@dB?qKfuwXQOIaDh@LGD#Q#w3SuJM39Yt<m@f+oi1M
+a|!+50^rHGbCd&7p&#g!>vyDAB97X?ZGU^pt~!`}|B>Dgz`AAj%iidLo}?EQ{Lt*xbc~k7m%&?@LJblhx*iqJlhshMY&!ta7TKUt6asE92uIK}
+913>Pfuef>;idA?=Y`d?P{0pa<)<7%Y_r2y_L`i;+f^4pAXqb_x#aYpg<vn^z{_&myA7hYmesbVE~nZV>)AV=($u8+eYTSA?sF(_xnFfMWD-X5
+3e}%B{>=&^!~(HmPPRp_o`ej1H}T|~Ly&$OAEb0O`Fp>r9l6lhhkk&$8f>wd;O@M?Fp^F-?Qh2)uIx}JX&TvnvOF<W1V;VdxJAg8U@c$Rg<Q0z
+4<~liQ3PH={dXi@#OD8AZ$*!%wijY3bd2oQlPW+k?Pc}&O<MF_`E5Ef_x;Y8w<Ky35h0`El*azD1vrFJzEC2Gx7S@J-woGJyW9^?Vnw>Ydosz<
+Y9B>CU`FF+Y2qu`)qYqaIrXPoI@Yx=&_v(<nAw#6eX3fqAA?_RTXDbh5P3MB&=KXct)B@Gr}V|r+4NA`xU5NbU?cDB91~?eV68++8w~{|gBd_0
+<)HC@S6kN4Ied3U7e!AtC*r#I>|nwr1RW3t)^MTYZau5qvsBiU%Y2W2vYV}`Mo>_t-9L&MLhTC>nq5*R<poo0L|R|ywA_1LCu-**oza*anG*#X
+LKH1fzU?c?qYax1zY1cae$|l*zD<h0%;yQ*c)glY9qc!^HAe05`(p>~Y7zCMQT<%jTTgcP?wz!)FFcM4GcrP#Z`7NM`e?jz$&wbTf<eZ>t~!YX
+A%1z^nFndxr@bed_!Ujk)|Y;V4u9)#Ikw}9I`PoYL|uv|rLmg0;i$^9yn{P3kQbkzda+yLM_}FudH@S&PZ8o5^FQbxu;)FCU|$sY-T~;va|%gM
+{|?F98SGa!0XGCU5TgvFvb`r=_A;G_@)O{1uW$5R<Jw|rDd-ppo5N>q0D|q#pGJ9-@HS{o?PL<H{*@O7e5doRg5SG!WdARN`!bssy(el;KHx?2
+-%kH&_fZ5^;Lys<lnw||VF^DNdJZX=8$@PN0kI@nxGJ9nk~Yu2-}KgpU<0&@y6g0B|1dfukEJdL4Hf0%_ZlA@66KYjlg6d&s9Xfu#U^kl8UL`J
+$YnE8X9w5rL^T}~#p%c26Q94%j9BSpHUfYd9RuF4TuKoApGEi4P?s4o%~jki8#tXr8ZJsU+4OqVKSa`ECb?T&jz~YgOFvy^;=9i;A9@FTC(P*H
+htEK*Y!|CaLcqydE!jJJD<1`8{N<`y4(OGYw!&g=l0OAHwU<y~{S#+@TbN+(stmYi;^o+st#v@rV`jEZ{_4Avq`cDcs_e1>I?a}DO<mf9y=yaZ
+_CXjZBwoO$NzzFp54y0hyt=hdg7?QRIxx}KNIvuJRk1UiZ+amylQzPQ(80+bz^kTR-0<!s*{VkX{QEVXgamM@@AI93_0z^s`(iSVD%=k@sr0RD
+oz6b_M<Hn<1P|3M7ZT4(7zpgvwX<t?sUZZ+<7BX32>|T|nUCSUccoRZz_T9-{M8~R0eNb>XXiKL7-SV6uAHs@dx=!Kk&G8(RnKQh{!10jpAHDo
+U%(KFBqW0pB1;3k>rtS|eM#^&#QQ!QoB5Z{$O}+6O!`k7dSg`<{QRg!XZ3N<-wu>GA_l7@IdtIkLrN(3CHeW!`J+;ur0b{^3qD$`Py9#{sA6z%
+?FT>_M`RqJ2JhC(#ba*24%jwS^3oe~+m1d_GP?=JDOEp>rM9d%xqW!ERc`z=qAYQcKF@PfEb4BFP*i~XCl$1oxQPfEejD@FQkl1a>+y2<pAK80
+drXS5v3RP)^0q-EhGZznou+`7<`2h3>WnW#yvXoVF`|ij38?NF+Md@`ab^v8wk(<-l_o2;`^<y)LaZj<3?4J(&qfs(-zIw?vv$16?)^yEU;jkb
+O3JCf_2|)39px)Eldx02+$bq9UqFod4MNM5TLG(~ERc|%jhTsv5ZgGlAdJ0cdxh}be>_NEPW5tLhtpe0GAe(o`{in-Mnz>8R0OonW+pdZgBszg
+Nsp`TNX87b%mj4`wHoT6_~AM2FUep+^kU~K-z$;70V><d6LOX5Y?fDNcHz80O_mlGI^`sedgu>o2|YDF_jZ{96p2i&yJ>8P<=UQF1tO|m3R-r@
+q%SI8YCD$ZMKa6Ob}aRZACW2b`Zh}M{E)}C#ZnJBMj2d+P`9a@Qk+i~s~l}ono^PI6N8|9o7&-Sx)FLG1a1yIqZM(feFasS_M?qL^mR+PF%8P7
+G$<Y5{>$-_cr~XvlxR{J{{tL<hLC>TT}fTMivwN9)l&tat3Y%hRknU)PP#M`?jYunhq#LkdBJgeYm^0bYM(~K#usOuWbd?PDii_!o4gA)(=>Jv
+&Y2Z;F(klZd#3qEH&h5Xg)6o(X=z0q^38h+BXs%P1Aui_lORe{t@=QCYetnYd+F%oD>CMn7AJVaY7R5qwSSuLw{$BuK$@M+J5{}V(HQvw7UhTc
+$1u349qVK#0TA#OSSOI|x&M?rTO}>7Bnz)zv5X68JvIzw4Yk=VM&$lo*@!mYHE7|rlPz(JEjn$WHq)}7sj}qRDE8CyQd9fOMZ<e{=f&G!Vye-1
+_O$oI1y5qL0dP3>6e}C?|NCp+MZ3D%hE%;~GvE;c_G>Bls3RFn>6<S=RqyzmOx5X-7t0s#Or|uC>;~ec*?+n#$TOZ_)cv0FSHZ3R_AvLB+{90I
+heid^^AGn;f-y+qpGnTmr!KVvZ``AY--lHlcxZ)xaX}KV&UKd*uKm<>ii&?wZ)`W|K$YUNZ}(CEFgvOnnFbBAJt4;Ylk;h(Am>}DGt<>xbr);P
+%cizp6PqFZHjGI=CnDQ-nGYs%Go{}Qd78J`lK`(6@<3xNS|n57LG97xbDtl@8x>~h&)fpi&{Xx#GY_46Am61gs{Hf{KXz-juz*JskQF#_$(}-(
+9lT01err0;w*Ku_{z-C4TA&Q!bveztTLC>&vhF92m5-p7bxVz(d6(l~da@K1yrv3BF==M_D_#O+-F{jb)zZ_b&*uHO)%>vs1%=WL6eex$+hE88
+e_C&cxViY!B^#D1_hW$=@93%d5`F44Ybf3Ktj?<$0Iu<Uj&uWV<8P?D{<LCu_QF<Xo%g0XBg5ioAVRh}ez<1h39-Q|>bEIAQ`M4>BGyPZ(8RN;
+KuUhPyIVJZ4U!u#TTc>alZG##wpFs)aOCAS7?8ns%q&;EQ)mY`KYGGaou=e&pkE1WGmve_sz*(2_N9orumZV~{W%w(#aVoE)QbcYzEj#$->jD*
+iUfLg$4b2v<w6IPpZBYzX-*M2Cb~c09>|)x!~;OV8#A?aN@kDvKGVT*F^YoP<Vktik77=88~u^D<yGu;x*Btn*DAjML=F4dw$wwWen6BBcu(UD
+?eu>-o!&iXHUi7D;3<C)HD*bh5;8m6l`Y_~uH|g@U!8ttY<=w?nzOnKT4(y3zmp@|KpOjx!0%}8>w&us7&5yH=)pH-oqR=A#uq{$x3Bw$Ek6|a
+)3<xQg1RkjX3!RTs(*+uj$WGn%w9Thk%)M(-a4<W)k!fCi}?a2Lrd!tat1Hv9r9$8Q{JI$$S(&iGV9{3By2P@ye#%+^QTI3B!J#z5jBaM7Iw<7
+A8qC-@i~aF_SBec>f*cy)xr96e5xqwK%_@a)7NS97wSNxCX=8_82H6reDk!X(u%Cmr0%JM+pE7F0kB^MGZ^T%=|Qx80Yr8>^UWza7>x(XMU{}j
+SeN&-CE5al7g{`ilphv(qhQPi(>>XytTJ?<sG-cCTr?`C_CZMP$Cff03Oy;Ta|*OJC7!oY-5~`|EtkB(yL?-qr;a)cB@2%d9FhdiSsF#TFjQ6N
+Ulsp|H?iAmrW(t7D>x)8Pl-I}dj#qnWRp~(@<5|#RVsE?;rpNZ+jlKHcP2rnO0LcM;X6@3tHKfXoi@L#;pZFP0wb1U_DV_1W^-6-d2LaQ3&q=N
+ibaaMcO(Ip8d6eIJPg!dn4i{2{bu*jE@uBq6Zr}i-pDkP9_nreLUBJ+O4=mdZbAOxMJg$OmMv27pFcfPhs%Oyjd#{ca<;@qr$?B(CJD5=>knr+
+_05my&I1Y-eg2GfnN_+-XfgU>xDKiLZK6^onX!Xv6H+QH{l}9G{S4uFO)1QXgcN{Q_OSg-ikV_pYbt_^I%0uFJJ1*X>_3!*U|LniK3Rd0`T+GB
+u00S2y`Uuks+D#9c5+Jx|A^tUlg!=!1(;Ik=x7WPnYi<XT&bX`w#-iODLwrvlKGm2y|H%Z$4V`1N6iUEqbdimT33eNj1cZcpG{33e#$0-^6)FE
+Jc{rvDsRspU6?CnD2gU$e}3@{85o=wsu*HbSgz)fk=a@CBo!*P<SFl0g<zCK+fL&06o9-SBhY>%`5CpAiT?a3#rq4ejvZ3nU*?=p&}Ca6(Xn1j
+BH5HVD(K7!4y7Bw8K{(oo~u5y{kS5KEtN8oJ69yY=Ks*;jzIpL6pQ{KxN=J2rBr7{o)k;fz~=IDobP_`D-<~R)LHEPTcFS{hf$cR&df4T)O0%N
+96K5KSo?{B?OQPuS2$M!EZetnT{c>z9+t244_dmeUFvlOcJ}@5x&j<Mo!{RmFy{eVaqkDb-~QvYl&@z%_20<mKPJo<n#9J^-JW0mUU<&$0DcOe
+yi_3UCE9v5cvTmv8I(k*sSQvo1ja(%`D2^>0HBk<YUuZ@-A$=)xj(NZ)rR*c6)r!E^1W_|=Y2Q4-k%^6MTGjTL$-)MZw4;Tz{I2w!;=-;dw`}x
+V4_*-H^x9Q{8{+GcNqb^haub`N9iQJbT@vi`Jo^I3}`h_SbqO8SX4W6oD0GC#sMw$r;egDCd4$cgMajgAn?*SVIt6QKL!w>XJ)_M{UYO<vJ${&
+1_<@<(ll)e@(#~mTznkcngvEoA@CdxfmWJAb9%66LFhASzJ8*jz~l-1<klc!QVPPQnxXD9dZeS&jnDkvJtYMhME3HTsQNR3i4{)>6u_RksJ=h@
+A2JA9kCiR9_#PA8OwAEWu$KQ*a}W3~db7pu&d^u*uGQ34Xgn&=b8cf~v2$+FA@MEWR;fQhE;+22Klbcqjy0hOWHcJ!9JP}l8f<|QC19KyZ|@Go
+xIm-4WeqFjV!qu8ahm9Fb{8FFu0&9OCn8lj%EWuor#u^I_-lfL2G(hNA#An|V%zphN_C!x=qSc++jxouy$=ehAtR1UIhZfH8DVBVyB1ow7MS>+
+yduwe*?qgeUg)ELe&(noHhqc8mxf=pvww<_%sa{j!(pUM8v2NWB{0$4uu=jYtiW5DN9Ru4&<w3#OU0Lv{Gc2cpeafpFT41W9AyQ$HIiv}!f0$>
+dWq1%OaEv;H+dV_(;y}N$jpj~`hB=af%_jphv+lGzWFKYf_I7eGcgCix*wI)MR5PxO>c-HU4^6P+8#A01Tg(92o#@vNHJBGC?dtX@F6MR&Wd7$
+(cku1$tGN&UDSatu%OQVz!>1{lBJiez+rqUn3vzVs5#%HQbnsYn8cvYB()C<RZww@sdwIq-@n8#FW`7tx}>#fC^CeQw=oKg?uq;pfKQHf*k}-_
+T=~e_a%v0CYlC*cnt5I?%-5o3_{yT+;v})qr2by`{oI}pHK-_v!VQ}ySkVPrC|eN>xb;U%CYmI_H-0%?7W}`%T%x4=A18wTI~3&kJ$$w2wsRB@
+Bcci=<dBI>@iXqwe!vP%S$4p~5n3TG%9$oHS_jt#7~jR1OntUYX9fGXCUIhQiAyf-gsn6+1YH=z;@u((t9JK{5<*qsKTeZT*oNSsK)B)AAUTiL
+5a+)w)nQ>AFh3gx?)$>@%IHq6iuEwIBNCABu-&F?`JD{}lowN%a?0V`$X}RT2RIJV2tECLI4T>PKmOEm%vA94F_PdNg4(j@_Op`>Hw?~f`<-L}
+!GrJh-iH1wYZChceI!2_yA*gofW4h;T4_X@pZyw0RmzV}rCN156P&C*HxH)7&e=IWbDjG;Od`0(DLT#(8*SicSrlqZ?KqfS^)_SH26@Zqzk)Y4
+S10b-H1le})0S+wZR*p#aH#bMW?H|~H{vM`Gf^xbG9K~mlL*^b$OuZ&cgwYZbYqXW%?<HdQfuseHkdr+2UH#E_d*yEm~Pf-rZUM7>x+ic`e(Xk
+V9wZ@sSp>H3(Bs-Ro0(De`K__i72Qi_))0>7xf`T@+%chIjHoVvWtLhXWMocLXD9ZZKTv&qv$wPFrW--cvtOBbU;oSNh%JIb|F#8xtq)<D#MfH
+Hg`_)jRoxgwg2aT8QKV)vi~@AsloOBh$PkdOB4wOeFsTuPG%=@$hwal_ROMm72J>&<SM2f=S7?pa~nr3mL&hhJUT-~LlQlxsI<H!A^ba8qe(}u
+QpIhYPT_6m{@1(If|yL*RW-(-{n4zCW{9oHr{H_+Y;2fQdS_sD*Ojb#suBkk4p^64bE>DJHbAX`gJoIWD%DV(C|S7f?3@ja&hziJ==d`tcZdgN
+Wu3FDI>qi!Mh}|neCB1LY$rG<h?X(rZ!t`grnhraK@LA?Qak{7lRI_|KR;?(&jC9G+o@czxQXU3HGl#|oXTSgdBjg_YlQaQ{H21dpQ8MzDfrvB
+rH9Zbl;;X9M4a)9`bKZrDd}O!C~u4$DKJH=p}z3`IjUPUE9B+z|Nm%gOK2DBRxQ)Jwyly+6(Of48X!HX-k1GWk=sxJlB1pK{Ta)piM7~Wf$0Aa
+bt`aHBLs6aBi~p^AF=u%HWgcu(V~#L&_|N%n?T;pj^}6vB=lU#zs}*4YNY^f+i&V=Y_a&H02#v$QW~0+6zZqG$UO5hiBzH95P?mqSg@O~RrW-V
+kv%m?Y)Q8b(P=liXt2}h6$Dt9Fv4-Njsz5Nz3-En{^*qp9G;DjskF(g2QR*Jj8u(C=RY@8Ko`RX#e<3{X#8S6_ht-vD=4e2lCmFtsf7ob^J*n~
+XQ!utQP#k>?20DJr0S|$o?@V`hr4xXni#$5Qe`ZxQY_D`51Co^{$T#u@f4P5!Q*f(#C$PP`Dcf1qCTGwe_#Hm_Xn|S1Hs`Xx!FB_T;KdmVsKi$
+p{Lr_$U|H<d!d3;B^-<1neFXRh5wHQ!T-531!^q$G-Q#{SYzPIhl{iRUV7zMIAXO_jcS-VS)pq}f`)RqM}ZX|O~Z&rdPD2{J`0;R#wMn9Sh@zG
+=a@9@z`>(PI9s>Pzw{F+d!I}}mxj7?m`7lG=?+9=07vT`r*Z#IaEy=_IDZa+xJUCALGEZN2_CytYOc8Fj||_K{dX!<OaV(cPqQd0%K6IzOSSZE
+as-t)lS|fFDyr&3tVt1&^fK`QbE#v(JxNZ`oQ?kS6lGRW!AY|-XB^$_7N*Xw*felMQq^G5#2c8_DG}9zg4R30Gl^y-9aWSEd(DV&cF{p$+HdX^
+E4h8`SQxlklgH$da1BJu><-d2p9VCumyF)N{ym@_Yf<YdM|xF_phhd@`56fy^5#ZEOEhYya)XMdum;a_Wp@MjLt%gE@|5`)Zz?k;>X+R`6Q!q7
+;&LPieTD@e5LUDw$x{u=CJ>sH<Y;fyv`pk+IS)%ZBxufP)@6#RIOBIHUppSR_!d_^a_kKpZi<TkoSP4omoZF(4S57UKSz%Dor>T`b3nm~E<ZJ2
+z!<>m-~ah($NtP+;q<n5mfdUcjW=NmjTU+fT-Azk3eT|;@pgAvG@K3QdeFET9&-|cUIbmJKeV$6c`T&<k=a$K;v1}+5>crD^xRelrE($w<kncT
+p>j%LVb|<WA2E8+1408U#ZLjHoLFY6W%=1FwzUxXXYc$mXD5Qwz|kMsKskvd6~Noky6fnKqfZKFk%VH#&3?_xdI;xtJCFFJ;E|G|Pt`$&2i2EF
+bs<kNs1ObbPs@1<F7qH$2_ZVvwwGnySu-r~Q6mROzqi^z*Cz+MG*{8yI{^9vL9%&TGxSp_$p8j%a}qZ}Rb-41^%K8T11eTgjvC#nhjl@}p+Gxl
+*l$Imjs1?gTS)4iTnBtb@}+x<IWFL{0n=R0y~*}jg6<X46@j0*U79jCpSm&Rp7Pm=Xji06FRaYft?Vvm0v*rjHN-rtXMcgkom8@$Lvc~#=<3|>
+R3R#5l5k+uqfTo0gxC@(3@*M-z=WkRQ>mVI5MbbUse_b0qxS7*Y>3?kCv43ulzqWMDU_4QCabr^C{R~zP$#8<fPe4Y!Acn~+3|8vT7d}OJN!Og
+1DY!@VyC#0%f>Kkos@y&o`%@)1pcW3>KaLK$|=-<9e>=lz(L4`IA;h)rncaht^^T}%>X~b52|*cCi{Mt<yCCk7dm{9Y)k#=_*k@dsMiOg;k9U8
+w^T2B%d$LbUYvM3M%G>zY-)6}AV6v^4)2M>(!t6c$Gm>c+Ysw-7WWsuZ=z}_#7&<=$gymw)-_1X*O?!MfMj7`+sf4~{P>l`eTM++64vjNqmFHL
+MJ|l&oxN~g3P~n}H^JY^w}Q}d?04{yJh?1V6MW_a%Fzo%du}Lf!pd0>StQvDVCW~>f>yrV)o>a`gWR$ue}N(&J!3dPrl&s}irQ3doI_`+v6!5)
+>AE=A&ObuQ8hWqa33q17s4GeqFj1MbZq(unJXa(}{w6fZ9a=xnJ~<&;H2<Cc^G92C9=a3k&b6H+E=rv=ywphPhyjXZjKpIn$VlCng&(1@AqKv;
+{QM|Qa;C!1c!b&H`8W5|u$3H~G*LKTIU3}gh;znCWAJ`W7krTml{?y{2EF@Eg5x5_6Lly(NeVKu_#NW4m(ygV)FqpKc$Upx=$BF_ob~)%Y%1?e
+#XM(HZmy*uv3LWBH=emj0FqiKWlPrDG^LIauq7Hr;hKLYt-%2|+J}%~&X>c7tLVjf%VpCyaFRMSz{l}y*$DKYM08|S(v&jHQ`mFcPqftdO;G`S
+c4}pCvw5Nc(9I-mP#maEis+;*Vu><(X1?3?k|z@!pH|R?vrF0>U{mo`@W!R5(?$VUy=3#|-|DbojlyEtiy2`6!v}IWgDK#kXwi5e1)bhGlk<ea
+yvd$><#(l7)EI)F*l}_<1~C8*c>W`C2I>RFP0byd7p2bHse5{U0ylYd5b)0S%&^rMPc0~=dzL^nHp5ia!LyXX!z88S!u6fvBOxAhA<ZV#mwqIy
+lm;MtSQ&H-s?RvwKc)P{;6pqc{LWULqM^?S1CCtgl7|i9HBk4WS2mZJhN7^M&yKN5Y_t@L*4+%y-plZ3%jP?8Nhg9qzteU0U?(ys!7j+~VnU@X
+wB_ktyu<^iHRu_z(JM9NAY&fS4um4r*rU}6zfuNocQ9~-V#6V+o6aseoLjsVJWracfvl%68VHRT8%Ab01*3c7gPr74(y?Edqn%lzrK1Wvf4AE+
+!pd`l09E^$z!g44pNyy4WY)nh(BN7P$_U>iEq>3BaXFSqjq(m`>0p=V4?T;LMi@WxLGex&x|tEuTKiFQLTxluaIo=H*r(FKQKxxZmk<ytluNOJ
+Q_gUJ>{}|zvCo$FA41@vg~JlAANL4a4@WTkkTgeQ4+x{#_sZS^69Napxa1Z{`941&7Q@8=oY~KIU`x#u%jxV;t%XaNf!IKpT`DLCQ8i4V$)RNS
+(jO(TeH6;V4e$J0k`Akjd3gO9dNQy0fJp94?R#4TR*_2NBcrsANl1|#;pu;efA!xfYVVSbN)&oY!@@yNMTqDMRID?o6PL@uOO)t~$G5ew{LGBT
+Eael5@-Q8Xj`kOaQM8DIxpD*{q?g|Pu%n`Z%tyA+jbZl=&q1hzBXdd_Y=&(Hbw?w&vw-Lpm9PvHM2`eTVZ=}u8)r&dR?JU%)@h|BRZ-!n5i2!H
+N$RMew7kU{Kfxcb4Ma{OM@M!&$kj-rnx3F5!>97E&r<X<@T(CD-aop3;#F;qurc_@$>(9jxc4*Q!oru}Be9yDu_TX~98xYZL+D9!Ia7O8i->qW
+LfW5eeCNZtS3A>_O)NnY?`G8%((|Gx8sWNQnaj9ovkg3ROeEGIf4m^x-*`7DR@U966zNM$s{(64c4x>U`laxzMPWz(YAqyB^-iXX2~40%D?SIu
+rzhYx7T9r>=t!D2ra@6P$F%Be+kpPSLeY_5W8Nt$7&#%3@Sk`Z;cA7{*Z3ho45)^Qqd896<%uDp(Q5}+Z?<J9Y62tUT$$B>0wz&R88p|7e8i}0
+_yPgs``gdM2tniNbF}g%O^LOE07(){l<(k_u2ynx!>yhyN!+cZD&myLD76KC>X=iKb{)mAk;*$qWQ$$&*>Xmdv;zl1?<n6SqxeX;uK$6Qg8xko
+Lj^}QD}AD;bR>?q{R|s8^|x9S!x=>4`-Yc(R8HVTBV|ovFcNhg8<kN~54uo!V=>shDFSpPsP-~u%!$ak8eP<<IXFwj#<po(LSG6PTgq0ljL`;x
+rHmIkiIo%BSt~hD;A(E;L{I-aAFi61Bd{vYeJ%5cWGm$wP7P@Jn9?5T9Ls)^&^f9Id%$6L@&j-0(xw{N4kulZ2&thOh&bO2h+90Y12VBCCy{iC
+=xL7HkE*iuu2!XK7&)GCY1CLHxStdo>YInoC*s%4+(K%Wr7)C6L*6QjI4p63k{a+{)+S(J8`zI?&GJ)L`A=Hl-)NH*aD;e#Ag_>i`e`IM>_|fA
+RgiAeOHyw4K)vxNucy79%zyh&F9y*#4S|bj&=i30%ty8d>BgLfG8!VAgGmD+NA42&8fbDta2xFCo{eN=#sc|ES155AA%7v_BYy6JxODWWZ)iiO
+pld-0cmO6mQ)<(Dq3B<z#QQ9Y-|KFOc(W`Q6MW2NLs%G74luVMQwMezgb)Bbx9x2LmnE_)c?LavN98A4-@*K~jcgyf3u+u&Ierw|k=-mRFI{WV
+7G*be>w_Khw>uq2rRB-is-9vgz++1)6MZT)oMMJUmd)2OcumR~?634(>r*tq4O-prkIYoZm{NI!>B$OkukP)IK3uwnfZMMmN_fwjJV{mIF@Zh|
+Yf9}%xZ(2J`r+g!7XsHxOX($1rDPy&#x<~LQEIy6u&=}7pfuKhYCv!4n#O2j_Fl~<>OEN&-zbd+U2Xi)L9U-zGGy##GVJ**jW~M>#RPXqt;?4I
+-1ysJJwfjY7&Zx(oWijyBd(DR9Y=C0o3y%Kf246WjIqgH?ChD61S#f8m*kZn(lQoD_tX@YN(YU!afU#=f3`Fia<Fbzesn{mDMIQGG!Y=oCbdu$
+5-4Q*y&T1c+OjbH<)x&KQ+*zR$;bN<&4`Sr4(7gwBm7QI8uiQbzs?wm4D!t)Hsqzk-8>k04=}yJdJ_{0P<@;pUefr<#wPZORuPPg$KR?*8|Q%g
+g`_Mg5*$=Mx~?qJ8OkK36nP6&QrHEJ8e~k?(;L$hu7i2$9p41=9?vg-Xuem_{X`L(WXp}Jb(ew=n!5+u-@q4@^e&_WU-UV7N%1B7ex48AU6**0
+P@kRyNiyiJbm3qZ%x6pWBQ});>WPJbIsk~glpLy@wL7$UdfB5qOwTaHSA!=0?3f(`l@iZe#1`v%TQN%@oiWiP3_5{l(06)o{-$X{V@Do4(Fpuq
+;Ucg>zfXOmUN`|IwjMt0=BDg}o02Vrlg*>3Lb)j(_GxOD59+N4rxezyc)@8%R%2bUZmolcWX&bPf~l8UWZ(|Wo{hqiE_F*vZ9c{1-)hnhZu}I@
+KOxH;1e?jh)A&Ooi(lGKUFsTaUZ`l<a*?F`q;YkvdZ$o*VsR*DMQ`}`qpNx0ns)4OC?7Oe5lxX-#AO>O+XqugKdM*KL4!3rFGS^{cZLBKL)kFk
+l?1C!D~u^BKm4jnBpXG3pio>0$TCzP8TojYN1jQSN&JKiIdFb)A+$zaQapUyXPva>+c^pOGhGiZ-Rp_M#j|>Tyd}A8MH--S{ce^|5)iIR%h%}r
+x{|ckkAKC3gX3Phcaqeds~QNP>xJ#YgR{0Gg1?rkpgC>UqBURYenRng)_rZ~$rxYA8U}}I{K#u8@*6J%-mu4*JoinWV)Ocm%)dA{2oeeGzl5`4
+HL%EBHhW4`Id9coIg&L7dFeev88$9mx^Aq#R6X9%NR`Q)tX8ej(IzV#-hnY(Q2u4Bm&O`(nUD}vlp>cV-`RPQQ~TohMUsj3AFcVsteC;+O5k16
+0#gz6=pe=*6n4HL0Y4DahPR<dX0h*dZL&^vTTc)<OPj1Kf)tWpejE`=<wG+ewUcCLUwFbQCWLPwUdetq=+`{!uSL34=3GM+AidR`8ca_vb6?wW
+3k@)U(~Y7A!dnJbmF2<hHP^`Sj$Sd<>wZ0D8!TQOMQX;E76=eWd%}8ah2)~u9JJ7NghnX#`B40^E*Am<#_t90)<z;2%xPS+Y#o8M7-uZj3l568
+UjjzEJttt9gJ~!@y$W0gt2l~ImZYx857<*~dETQI5?0S<)i>PyQw`;ZkeblfrSJ9q?$MXh!1w~TeaN>TN3*<CS$(LoAz^9$`$@=EN&23Gbcsu}
+tPc74JtT8Un^gASE3<1WDfZm%i-GpZU|%H$rV#OB!EGzp*wSlj93c%1`AgWCmQ_w1-N)9HYhJ5ncrSepB?`}$5S|$}FPdm`Y08@1(NwYcE>;#4
+5zZm^wgtk<yc|x7sq?ZzFl2)dd5S?ehUGzB;p@pJi+o__(9c&qoj2?l{2PO*wr@!Lj0uwOk`C~`^dA-B%ljaD_`L`wih^*K4)>OLD7u})6=>N-
+hrNfFoX9LnzJ+uHU8%x9b#vasYQ$1}e5P>T%|S3S6-T3*C1xA#jkxrD7Q>-dc<!|=Ze3OSaqw?-=tm;jqjnajfIrg2+fS7Wn6bZyphW~;L8Id9
+?xUGu#O?2v|J{tC0;8mZlU)khDFdQ)e(;HJGijAL9JM&wjV44!hKrm8-tRr?)+9-WO8U{2Ss#^9Ytym1OU9=u>d|kmx(due)L+v48J2rzY5A$P
+EHuFy=fp2Dl<gs#V#zjcRTVXNCkP`t+~gYGLGiO<<5*a~xGF0_v=^$B>P8%D<>`8O1<)L_RJ-?uW^_MChPbxN=HIjI$Qt=@SHIe7Dr~=q3dH}n
+Mu{@EUfzRjH!L9Z&+26C3<c2)H!B8>{OB8pQ|G0$g8NT=Jry|W0>H``Y|ks_Du!NszN={DQrS3|E-DXdV=T2h;C{`y#O0O_H5_KY-M_jrOq~Z`
+dCP|~vo8*jirxA-Tw7AAW}C;RQ;j>2)tH<_^=&74GNy1{ALOHc!Z6`>MTS$&#WMPld+K`#5SfDErkv){$%i8gS7+<P7;B8qv2+4#(lDXN`Q1%<
+<W+}LBY%=D!mvzq_=m&6*0yP4rct3cF#FVFY?+I~0UF(FvDr0gWUF08`HQNLm~4SBqRn(jmbnt<ZuWCka`vq6IaQM&biiOlfb>>M{V1{U{tKP_
+!<H2Z6TJ}4zfw}&KrWeM>Y(l`o#@LeN<%z+ydoBThf3hp*8M`Pg<aJ4aypF2j{DS)R<p<FrJ@KT8Z3C^NVVKrq^&t(i%3E5I>B3E!UDK9?3MNq
+9(IW1*;Q;qL_DX%aq6aUx#pwByl_4HodQ6x>;bCl+tcn>9@O{6Ws6D04dedji+mhR+ALs(axk1@77m{q(5qCt=iRcWQbu}FbtbsggsNoqKaCZf
+M)ZUZZ$S0JPeRQv5Uhr3xfCGQ&oCqkq`RySnuo`A$}^OZaT?qdj4&0PMb?H5vxIMHNLf&8U{e(mtIFt+;oIO~)fkTg$*p%uE>$&^MwG2{iaIz%
+RBkwpy43<RHUpX4m$Z)rsZ<H_Q^<QSS*CuwT3OksKYt(w%?qOpb|%(ssbIpfzg1pDG^4s9B^uM4ow-`Sb3)npXipF8uVWTMU(0~OR@*!r`@5|?
+YL~<)Wt*yDPfeRUFvU?#H+D#^0~G5z2lqinxJwHC@KV*cqPYcx)ThGeB9Z!wa_6(}dhXDr(D=ai??PzYMd6^b<)b4tk8@f7JW7)qwU=7aD1d4_
+k24H4KPLu?>vk-%U9>U;4zEjH^Vd6<=w5xNF2R9{0rKl8%>O8mzuFB8)5O0UN>hZ|)Z2++qs(`-nqX^IMFM3@(*AC47v+p)S56G6m<hUzTvFu#
+sa6X0lCSdd%5IcKii;%Xf8=OdV77e1;a#iFZ0U3u#P<{!KH$+-8pQ+kAV#-reLkf#s%=Q@`TFdztcEF;eO;NyPg#*uMDY2yo}vv&i~yDDMpZOd
+B^bQi7d})RGSDf0e-%`AVS3NGaQ%+)Tn$JX+MF)XY>n+2n>ordoU4)_%gV;Zmg=ActEQ_0%XdRi8FN8hW#FY*_=jBIQmNxvI~HUOH`nX2BLv1y
+GhX1<ZHh&22NtqCh?aszqGUs3gGy%<t)OjRje7yXETU+|FjE!PCU%?Se>y7;@d-@j{DBWS0yBsz@{68b<aRBG93G>}v1UVSdn>2ktR_mjK}@AJ
+dv%Rjkuz;7S|813(KF~T?e*`KBemv25$>s);vv;6<P(_S&0JX3l?ixHWrdRN*eVB=lVPK%WJIKn4zDtXrSZB;SV44HYkVl8|LUyuxOmS-GU9Bt
+>d71WEJ9mameCW{I`dBllwD}JH>SO>f{MMFJCCe}O7=xPYjZi()yN)5h6Yfr*ieTT%%Pv6)X_YJQ-}Z?Tt8Y_4jQaR3N+;-B+Iakykm!;^~x!C
+MSCUiZJu5-`>GL9Va*3^e8W)Rl2FfKkLDG=W%aAgG_62y4i7G^8kS;?0>dk5Z}iATgYI<6kqgUornn6L=?rrF;Q(9#AVImri~;mvMX_3Lg?1+<
+ol)$lxtyl4#K@{f@&$<XHFbf#xJ1s45}_^r2?_!VPaE5g8-*X<CE3~h6~X!!-0CSjIGI!0n!w?zL2SJOFza0&qH4AqgZR-L?^cqC8f8hNsYC9Z
+BN|&_8*b}DOWUp-#emRZD79mytyPvz+G6S+3`+_?c9de;=J!ZVp^o{IF>acNH27|mf?HIxr-Q9S%>sjx4$CQe0E|3Tl{mq5*++aNG~XECa^OFq
+>f7#}F6|8SlpubQZgh8zm(n0UT1I3E#DTtXpcnuTNP%Qv%pNU9H#DRY(RRPWJ=*Q^{v2)BwT&wEh1xg3`x}yyu2-UQtXaI2(C~}U{X=G_6O6rO
+$A*Aw^A9#-E~v>xl|~Q2L4TBth-6H#!cailphACKq>)}|`-byEt95wqaa)2<|JGU7;A3WB%s1$F#{q3ojKnDYl<tgFPr<`sv%RTL9J<t>D$-JY
+sea9h%q@xj>aC^*gC5SL8%L|2Vs=o^iuA`tGmR64;R&Uy^M_3k%*Ai}nclRoh*qdM4*8W@RFt1=^Q{;n^}$TV5CQ5f^W+!NaJI`vQl+?8K9P*b
+2-ftsRHXi<L7<@P{7f0uWOs;`sk3vh6?Q1c9Cg_^8VZ=;a+!~Y-W|yfIBW+b#LseYCR@=g=51hAL(-bcsETzI95<M^X*SJJo$Y{2Fy?IXl|x={
+l4vt!`Sxa5f1r6V$KfZ8DHBVhT{)>#C59OJt<hX41R8R$M3gkU?kdu#oO#>^Mz@CcfOfNH_<~jxV`Qr7Y3EPGZ^U(J&MlL~bzFwl%(r`#btq)r
+?TAmwylAKx9=GQEf<8M90CkVXMv0+6n`RnLaiq(zLC&`~k4hOVOc<cjY&NtWRGIUmG4EfY;p>919V?Dz*@IRUk1YihoBh0-hOAbm-@#8~q2MT9
+oEq^?=3g|{a?46iR(M=h2|bLzCi@|-KjaV97@|dl`G5j8bObsF+XiF})?%TJivjFg?He5ub^7*!+bA^stig5R_+CM4=xBS#lG~zw?SSMTeouI6
+v9BEe?%L3k;^w?nGviE)I?Cq>cu{Oo5y0EuO-RHfXsL`ujF1Bi<@wNV8jeO!liOMSQpd_|T-$3pV-#D}L(yQ=nP|n}1{QTd1{&L8g9a%#c050i
+p#Ap=x)8C!39-$L3_v4kVehwL6zO+qq~O~zQxTMBPvQ(uGhHeR42_B_LFUtAEY{aKoTbasMjibA1GhgTWNXHdXJPu<+s9r)k!s%Q{x<GQwwy}~
++CWx(4sodJ(Y+0_xS`p`OF?22hwbZE$V#AgAk~6a2&*d_6utrl_*JVRS3Lt_vJj+@p%aQnvRpURbS%=gMaOjI^H7d#VbS0Hn11|9-d-|~Wb*G7
+VFc|z0inv`b8}9BC<$QH!W<(=5>!$#rO=ADi2ue>juE}@3_>YJqC_?dvaA7fU{VNbC?G0E|0d?vRnxtAur9jVU&f+cF{{Llp|thfp-BTuJS#|N
+2>`v1Cka`gzE=zQ{Cd&W+!QEO%CcGdx?sWd*6fq6Kp8{<^J@ET&6YcqJ?S>=b4olGa{)%RBOAn;?%<Wu&D+)x;W9WEz=RQlokYgP#98|aS(_X=
+X)uYV8v>6J^c(I6fY&;kMwfZi8asYlA#+^yp*FNajm?+xZ!DxlA-1v?RxWlc=%TJbPX=>WbO8INuh+|UC{C3{!^FZx*)UkEPUly;rR8hnvO0uQ
+RKxP_+b^c%RnJi;Jxnj#n?}TA23AOkDQ6!_MoAwUMF~qhnQSv;pc4u{li4!!l5<RI+!|`WIQ@5Db99+EF~fLCooS8T`8@b9t)Dzl3_%B4iHiZ>
+ITS=;m)|0!$!+Zo4OuZcN|`yq!qzuO5Zm?*216nQoau@-3AgVAqkMIZkr}(?%<C0li;SO!i(fGIW@9`V63-$BHg?GhVcB9@e_X)tSTENT-L0Xq
+WahAG(A);MqxWvo-kd&&7_;k7qFF03=o^l2xL~60#*4|LFSVtUjSdJBI2OAQL>CUOPgU<J%9^5Rhth%Qq=1U2@zEnV>|plxdtq0aB_w+w{xz2u
+>OGKxC7j{aM;iS4iyuTGQhRr*&Ue`cp!*g5h~3@KU}*_k1)La-I*5n8bsOpaEg&uQvEKDBsU|dV{*8%Z1eR<Gpe=!<F<p`lq*5ERXZygABt7#J
+^B~l`8z7bBe*El(mnH>Pw$3qAwHA|<IRak6Qd^pF2^9(#6dQHj!od;85IH7h)5^^<vvO@_YG$TNPU{*vQlA^DTfYQf<!KO&Pd=KeRJC&G_tKdw
+WadT3eCIrH8U;Z*(c*;4zj{!DCM+fxn_A9N7OwNnQDScqb%vXI4i?i1+v#ZsM+M2_yy|W>F>r9-6-pI--Wo2hV#-kn?LMMK;Q=ms6)PQNEc6jM
+@zYvxn!?$|*#y6DsDpe5zh*tO@$8_wYG|RAHdPIU9dY&<`3mhw;iy}O-A6f6=fD%wc)L=+kG1=W?JgJUiSmVP6F;M&Rk@MLc|$#GSgs7i2;OP7
+uJDQrExnKxlvTC+#*E7m6f@Z@wY|eR4!%{b;=dQ_Ue2wgm1V=w^+&8ZStbnuTTurobbMt}BZgpHJ4yc4B8@_b4SijGuIzc?5k;yq-6qx*MqM=C
+yzeCQH@A@ehPl_(K<$zYGY2|_>Y2eo4HiW%R-3Uw*XcPcyBdgBA&8uwUd?i_e({FN!ZYbIWW}_Ju^Yvihg<rDJba-4>MlL(djuta5BQRoZbqCa
+c93d%Z|U4gz(|8+((1(-7f09Cf>|BQ4LczU2cdfu>Syrq6<V<9L`L&-_l}sl13?_%<N8}2<Z^P})VvDtzj;----jP94hDoAndeyG(H-ptghng!
+?TaPb82PvOsif#T!wk6$LM<!|?`Ay3Lw(3<H9*;x6(d+c>UN5J@`fVJ)vgWjZBhdO^{wrQv+rZ|_sglo=8>Cs(#WE7@Srl=-V|S%TEMGL&s7*n
+D`cPQn9$(lWv@*E+9;SwEK3=Z$NW-F-Arc(Ul_VMvIw}0dr@<@54Tw`Z{c{qnQfz@7+<7=&(4`)rMU4Ryq?#AjoLB~z{^$b2bKarPR?CXLvfP@
+lic&!*%hr7rtXVrf%4JyNnDbK(7=!w<)es_>pCP_sh+Dj#Fe5T>|JIbPnMuhp@?)J4)U57kYX7%J+nxDPz-qSp9!sk{WpY1-a&FN#TG(@2Bo>D
+nS6di(wP(Kn^ne)Eb=|Gxk{87_C~%u*QcIQSwVM8>^kEtS45G@mK~k##?@#As<Cf#6?gZM5`IK|I>vwbTK8%Qy7SiJk?Wkbm)sY5S>|z^axQ6U
+j8v<j;P_M(wyK5$MrJTfbP&yIHx{g#8wrK*-^Sqp%f`{cFxYF=oggl*vlArnYNys3?2hEGWa&;ADyW9<k(|+TM_;h5dlKq{qfL*A9I3cjD@=~E
+OpL!=!VP20#c#&gU0iCMfYUgfS-i#QC*`cO%dUt)jH7lnpT_{_e-2y>#F45$%hRr$9F4yED*dtKrTSM>tpJPS@dDqz>A;vCfmEWEYEnOq*<gvV
+$aEKxX*xu0qJMn4_(cLQ#3Xx6JW?)BMehMIpqTNk8_Hoe=CjYFx)KN+;U#68Qxmo?QLYT3QjB6Um1RpO<}!7zwq`7*!63AITnF4H+H;QIwL_AK
+1LcF;aq!>O+guja@kEXeZ7g!;De?INR%2{5oE>tgy*doIioP23yZcbtA_mfMDG*`}GeVvT<v1JYlD!w6W{_Wf5$w&FI3x4TwY`&@y&AOZq8KwI
+zg5Wf&`5XAu?Q`mp^%6hZBncLuBJ<*P!=(<n+T&JHP63Q*nrVoj*(<V<h<a=H1QM4(ceOU)jW2a^3b<3fj1aAx~x7%7(@YY8pm&H=;4fY9{q@G
+sAkCyoLu>(ZiNmv5*!}|%XO*{{JrwJMhYAAr06Ax$Jp+3RZ%=p`_D(;En*qv*C|50l~c!jB+hFFCFyMj?WM^WYhd)}%H4j8{tg5Q*C}pdKGum`
+zZ0WiB_`%-!qKXn5o4DzgA)v_RZTUB&w{C`9bvZ#Y$S%&3U{=woMK1-VNg7#lD>FTc;1zc7>Y|nfpBf=$SKf#iD`0GU#~+5A6=buRs%DWBGLz1
+z`Lr4t8$9l+lq+OyE|zwbUH$mc2M%9Dz7V=N{l#t&rG+fQVirQ#~kZ#uEYQ0xNi)OGO{nqK1Z<bK#NUHV1LT@jb0?i2cLsFSP))a?wks(+waPT
+lyMBrK4vri2Lm%nb8tBn6LVLi)L1v+a|%OQ*rozD-fBSf_^l}vV~6Y^N5fuBRGv2E18{U`%npR5`U+hG*bz6aZT<yEn^X8>UH6bfw*LL~hA*lR
+w+=80zbWg#T+>Po_b6X&Dlzk9O^9SguGZP;<J=DuV=78Q#k8r8Sz|AvV9Bbfz};Kt0Mau5DFIX#1)`A1n)pwD&41Es{|Fh`UJuEz#Ziz)grE>s
+*&O=`3)fu-xt)T&bAh7JO38j&j&0*`qOybyFQP|fW323Td)y>xKM3;}KEASJgQC(e7?~XNs*|coqMJGTYzj85c?@#EbF=OI@ka*{LX-@gge)Cm
+Ogg&yQ_osc43`2+y_(X0C*@=}r)f8{$JobHNYHu_x{*Ul6)thu)%sk!rrwcce~Ux5!FSqtycn9(<-&?&@D$+lePgyz)31;>tGqd+yS+umHLeth
+GcMsN-lE9{_RW^hqiJ#C#78gc_#N)JO0^vxR`!6^iuoEMwGvL5oRZg^Fm6S|ltOsMBQq<tnoQ0xG!-@)kXiEk&iuRN^hr%fm#4kig6}P^>0*Pk
+JbkC2N~=s5--?>qKyFmUg!p$9m7T;U;w8{EoisFt|E+;zG{$r@=(uA0NhHbpb`<xh!1)Nfu7h*sV(2yU{=0>Z97W}%4XDuwBdQS|VA)-L|57*f
+GA@jO9NEPzya&*5d<C~zU$Jh!$aXzjY|;orC2EAOq!~}q^A;k}l{|^6RyRT*%kDAKV&TT92|cr!Ivu<OWr&cdRJeJL5?U1It$w3ozQC5gvU`9o
+^%PFgbra2P)0ruzGdXGf8Vi4T+QX^el`0t<0{b=r`D)5v2hF(K<sXgR?a*iL(aoY=%ku3&ED`yMaUuqxnA9DTU*k^*G0@KO_IGZ;BMJ)U@0{ye
+Op~b9y1-FItBQ0&JtYe)<8%LXOGjddV_@|MHNl<1IBS@2rAe>@rR)((FIrmBB{3YN=d)iSdJAlbetWiP4kLOj35mE|G?cMVR(`S^qaIf}{76Cn
+xQd|sv#U->(H>RM9WM<<6vy_gAO$_94_q0+dU0i%q9<vM!>N(m$)Djgw(mJ@x!mbzu-j>Dn-TR4ZT1XJS*#^S1d*U=d?v9?kZ5Dl$})^ajt4%+
+GDescs|8ZVY_`xs_%Q)Alk}KSaMe2nB*-+1Azg?IX|kY2y03~Nl#PQYx>$nIGpvFY2m;m)BGV3`apWe6Q?g!OXs=>6tFRF=4x&v7sm3*SU8SZA
+1=xL6zp2WAk=m@OQh$}|Oz8-*yPQs~I`b8SFCuPM(MMuGZNv3dS-)DP3(zsBIy!3=8lJ1;`z^%_p+|M8$gt-Z2yFM7KXavq9k`Zdbofqnk3#2U
+njU(EEs<TjhC5L-sGW&J-&O_KyxSQpiW)(9_VuWdQIpdYmZ=L05M@YBHCOp%UBFaq(~zQygoiQ%ZbFY<Gck?(kEAEgCmmHeV%OLtam*^`w}c2r
+_7CXN&@3)hZKvc)CzURanVy=0yELTB@)**DrFdX#YIiznY~IqiEAE7<avxA5T(_FqU4PBdS`L)D8WK0~#?Xf|vt|kIo=mb#3o?X?9;vr!ul3Bf
+;81K?my~7sE_-~g>o9Grc?I=?=qY!qOJX%E$8$McYgGGd1?bz`)TYwuM+MdJ;g)twon2%ZZ)fTO#}IFsMBYA98nXS?Gr|_8?BNi13SYNXQ`P9f
+20F$g6}^9q>A<6}Z90a983)qB=RHMgsA}Sxocnwn9<;$ei)Vzu<lV!~w=Bw6%F^}e=G!9{#}?yXb>P}`!^xq8CT4!qHQ9DG*^%Y;VBYY19yC|E
+>7ExBXUHoit3`YfB-N4qO!rr-z6nO;%TC-yUEKZs`J-nL+yY!(={QJd9U1Dx!G{gA?RJq5L+f0^?t$NFX8VVty=RbndtQSF_*_H)?m5})3XAR$
+aFCagT-96FM0<bmF8;9e-!Vk>-JPYbsVyK2(Mx96tnTH?8v8awMh)P5fk|18{o-`vUqOFMwc?~3T%jb~uC)p3agc&3$JeNobU6=nc%$EcT2_I)
+3pQSzVub`YkhEHgCJv|=!vbjg6jOndo0cf<8E3vMH#c8x8K`0p)2GMw@h;raR+v~8AW*lULj(~8zuwu8B7d?a|DXQlYCvfWnG33GNhLViSNnew
+!2IGD^$L83?u*%Z-n?HHLfL?eb;X3Q4zTBHP=!&~yVZlird@xGDawj!sn^OUTb;v)DqeOVLD%QOp#o596{<<^6IjdPm0%XCd5QAnR%Z6l>&+%*
+>-=ojz16th1QBhEsEg&Ka55C=Nh<~Vk$MZ2d<+vr-Dw#_FIG#DeMGpc9m^iRhT$>8s(DjY<uxiY3`=@wELz<RTumSY0?+#4LI3jj+mbLhyXV}r
+(-c+gLnG%luCLFC6aK{0aev?B3s*2GN>cOW{J;UW2IO+zHByD*;`L^<F|Y|oant$~jxxw0KgBRTb;%k#Gu(-?7UQ@EXg`Lk9XFg1)4oK?tads@
+X6g7&?=zXM<lG#sf)VUnn_2Sf6j*s#r)tAnEvIbt7}epB+8aO&jX6M;;gz&WW80*qBkL9a9rcvX35=iLb5kAIXvgheis55UjAj$q%F-ZRFu{`2
+tYXxis6z(_zzv#8o2q&@6}~jJaos`Ewe=`u#Fo<0+Wur{8)NrkU*3Q1+b+^JS!Nk1@x5$m+g7O-(FMu!G;eE6^|dsL<lLlHv&y?J+cO=f4|Uh9
+U0G2!uX<?+02gVSQ<KvO<_2vcOZ8WIIm)5ETaHI~2%4dTI&C#p;TO!zpPA5BFIH(fa^;4{IkIdc2JL|cDx0CQ<sL(+z9pszGNWD=j_&?j8ZMAx
+8Z|pAt3>B`-n!4g6wjpz?5s9B<f%oE3fjzlJk+LlC;5)UwqE=Vw7S>d27YxpqHrDfnL`k^&av<H8B@o1A{&x={1STm4$@XThV};9{-;kMMvft1
+oHGM|atR=m@@}{clQk7NI27I8HH)H3ac30J9r=HWGJ52}d0cMTUSwgtKMI89+EH1PbFiPNDvArjxm*O^*haXi9?;k`l)b7)Fa?^f-jlnZjoXhL
+{B}}dyGa}p=dHQ=`?81it9|h<_3Rrap`i~t%VGu$rG$cViv!$~pTi7;mS?*gUxEb{y4Nv{W&R^6-YVKrUR15U)ESsYK!q~>5N}$={YFjQmk$)1
+3iHk_{NvV_uFct5+_$ifvxv<m!se9~=S-b~=CKd6U7<qx!v1Ob3vsCmmSUy6I$_oKT3uBlvw@2E>d;4;Hjb5jlhKw<w^+x&%|4AHvoE-E3%#I3
+j99A{O+K=Kl!}_uQ!k`*w2|fnxzhQCiYbRvpi=3mS=5HgM7^h|`2DwoX<WzeQvmKD`jTBG{E^0t7Z=%-pI7$&yA)YHp9?LR$B^o{ia<5*SCz=<
+6co9f16bBf2uNYq{a5+tcD*je<X_}yEU}yZNo7svox=^*9K&G3-c<Z@Gy-9p|0xm5L$%l#53Xb2rqlX6<mTf94`tKnw=)Rz&9<c?)S+DL{3}h=
+*flv#4$Ou?YEa6enu1jeA?7oS8#E<D4>8t0nh|;p;VEbxk4t_Gm1VKlLzpwM6joR}%Erkz;5fl~P#QM*ZZo_pq!F~ctqMx|aZ%l-76YrCPudYy
+$Eb1ldy*N`3UY$!*3x=8JrU%wkn$7tV_@!AU8D{vroEU!yf63ialrv|stR-!qp8k>nQwQ$Kc+4Oe?F+P*3Kcl)w-Fd%X6S1y9B#hXNKkb38<k=
+1pq%fE*Rq)r374Aq#(v*2t2>!=fmvMD|1HYRrgG*9-Z7c_lp@=>)?8Z$^UZProMruvAGBJM|E7ZPooFm_V>;&-Q!=0k-gtEF?0|`Ou;Y5dULCY
+P2xjNiwj_G8K|J43+BoSe$&2PAM|`x%pnIB{kHsb+&K#^sdZu2+e;UC@}!0M;>YhWM8w5P{{fpQT9dy&Gc+bCq#qjw(tn6(ZBok*%&sw70hn;@
+IVGwrURQLiS-R?a^x^k;w&YQsrNAaV5a$1^yk)MxnT8k<AMR5-ge8@RKrqT~o&c~h2N9DM0*7(R{~v0KUzgAO^lJYHa2g$fSaG#^2f-A(0_uvb
+6;X2*66_G9T3k_@mkASFIC1aof~5I;I}IbGYj!DA?dgaozdv_Xq`Fswv4M8Il~;&&%Hgn2kg#Khjbg^i+4OHSfj@OzK>*tEp8tD_SOvSph52-!
+C27xjh`a%aD-1gh`C*z9V_L{Q#Du+PkGIt?$oxb5OwMikm~FY}?OJs^8obCY_&(6IM$Vd7Q^mQDd$XAM(qv#PkP-p~knzHJA=P|8;Nml9{5#ux
+eGCpLl;DhUx7N<SFp855T=yhV5V5wR0(UBKey%J|?t%5UumDPCFQE9&cALg24<ttFr_vZ#`bp7FSPl@HmT5c{Rlty%$M-AC?SF+su)m!j&DGW;
+Bw3>k@}st;z=vi&mx4zq{uK)AdgUl^n%0bwzn3Bz%`w<Qqe3JBgp<1qH8`Igi~hds@MJVjbZ%(CiE*UW!$P>}G0-jq5OwaWD5d>#U@bx<3w&MD
+AHO}(Qr~=1p|6A_)3;5Ol*Lq04gCEUVri^Fv}YdhHV41#G*uU$0!DpX<?&DitrRqk)tvFPC?yf_^MNZcD?l&w8T_`48!q_S`ss7W`z$%{3CY0N
+6v#}?8*PZHp#^{z-S%UDB%S;DL>=(LSu~~a!#aYl6-NAhMdXUxLzgg+Aaq(0inxnnHW-j9QDJwZZZcPkq=w9-!Fj{zj4#hA86qPz=<FsbMno2)
+BqYocy-Je@H)~)#ee#O>Y?z^20oSzVn7<T)9s$dI<qPW|-dh)E-NWq~o(g_GmW>|T^U#jyc=djkIdESSo=Exa9hXus`jBQ8V8G%e@nPB(NtHlB
+OS0ErPQB!&^{r?DH8|w05qP9l9}g&yVnT;za`Iy|4xcFn%3{R~^#&jsbU3KD;PKkW^uWP`i=s(y9e8rVAg!P>Fd$n%q{3FgJcu0EIEzSv-$7fQ
+dN6GIm^b_%ru%W1Zq&Y7Sbsz+;siA)vBn&*iyhXDb6tc17%COgCjwwoIh5TN&KyE|LUQ=9sGb4YB!JT=%>5~DGc6_yeQ*1+iaY<+Ij#jPfai<^
+KQ#f5Aye`Xg*B8oiNpc-X(?&a78_vLI~EPvdBgkLhVvdn`Q`_%Q??y9^g(OFexj8huWVRAq^~K8?fzFyyPVGyv?LO>Nuz%-U%kCOlmf^kmV(6?
+T`$hcm?-Rt2*2Br4bFut9OMw~oX3*_8EN1#O3I!!A{P-3eP91BD@e*MeaSDv1tW}0Y90tjb5v%%Ma~R)Ra8AaPOg&Ai_zUFdr>(qJ06+=RPF!L
+Jqx;@BDWdVzs5REaL`*OdsQF*Q(A$>qnQ-!(4ixa6x@IjS=9C0?xiTci_u6V2xGgKfcyRk8dJb=d2^=pG#pOIqF>Ksooaq(CZGC3Y9zkE(obqn
+Z+FvEN8j|;ap(R=G<*NxoFaZrVuhxSbECayz@IWFLSr#6qJ)^sYVDFH2{S_JKk5q_g-Y48E%ldBT2eDTQt6diWE#kTvZ;{ew{OUkX`GU7B&mpP
+fTp5ITnz@ghZ97$k_}8M`n^-i!Rm4;(hCfQA@mUJ`lpBUEUfBDt#s2NDhd%lDhiiC*JWj69ewvvhs3DR?C*BbHPlbd#>yOCmYwB;TSZw1OG&M8
+j>L7!+BCN3kbu6jG^Ia8xsd9qTwS9j4>bYbu`vm6YBDEE>`i(S)dB%?NiWy~8ddT*lT41E_E;LtBX!eda+3NT4<-e_2rf;Cs*ijMiI%(<ohHw7
+hN@hA8>-20LQ6~T+0w8;0R1CiWVfm}m2WAeC2fc%)^Mj*Of;7mGnJwQcHp$a$Eg-lpb&~nYtIf!r;#9(%g)gWC8jL)#g>QL-B2slmK;DybZ=uC
+)yUTKTZ;5oAxvGmd5l!1j()k1GkM)H)R0uZKnyKv(}=;KkLc(NdLe?E;b^u)ndu{~H%~+zU+P-e&l(lDoSz1C=6wIfc4`o<LEO;PW#39DV)&K#
+_D~|2hK@opje#UOT#8jeI-}-|9@r2`m8DQG+T{SSZN260K`?`Ii$#!A&Pv6PPVqvhA0Q}7AJ@)ZBFyCvJkg8}WGx>3%_Ye#gv-2*;OD=#YOrg~
+BS*lBn)o)zk5Q)>VUHfeY32;+O2KmczPXipYgI===LB$#p!$(bfqR(K$eRSSYePmq&03BTG)LrG^bd6H<SY0e!e-G)lj8L(SOUce<$n)qyPl%1
+F~Z~TP=H=FA<aZomC~UjG9%lTQ?}3qhdSOAuG6%N&Jlt&6~M%+L5cSKs26k<c%Z)Y99Hw3wxNlh0KGl^NnE-BQPGiLj<3{1_uwSg_CuPl|8(Do
+F&ABd7PkK$VlC^4@bT6JdGJM~&Z;>z2ng@nRxS%z__85Bc8*oWjE@oR=%E@`lvM-ErGlS6`w;nVh^03E<?wDS(0gi6CG%`Kv?BJf?|(?p6zuHP
+V{&G@9{z)d=w_nCl|;hjsK;uZ4oy2^2Y3-$T$TnVHpp>3CzchprlIS=p-$3*C6Mu)6SZ`l^0M}{DSz@JneHAC={2$UQ?il)f${-6Rge|+)uN8o
+3PJt|0NiIL`PV72>fV2vZP9vP8K^na8X6u6BsGV>R?%)7w3y$eVT}oXtVWRYn5z~8%jvMk;3YkUyL>pPQu$B3aMwstP;2Yx|8_IhPk8y`s)^OV
+S*U(afb>AC>~!|%o{3ad`XZGA98eUF^vqCv(C3NH4mxXpkA2zTjJ$HpA-%9Geg8{YM-e;&+LsCDq+oU9QnI2{j1U`BNl{hb7pjrbIi*HflKl(y
+djlMlY;qO0)j8$hX3zrf&f&9BTQ>67fZU=R%!6xchz0zYi|{O%UNwfG{fCSm{R;+Y=b{@b7^V<}L%k}yA`4Ye?{sZUQ3>_q-U11+93(CV7``~m
+R#geQ*1}P?FWgrX`e!>e#6=z6QD{R#eK>g3k^=&jtEM^V8z9>+g~PZ#o8+Ak6icFSALmPdWpZ>%G{@u1H32lCqW(P?C^65PTJO3Z7CS39w)8|+
+-*EU)y$x;|f5WOzj8{1S2#nT=c61EH_y|gp4uG1JYN|0iLlP;Q7+FlJq=js*7;(Ri%9+rz`o=0Mz@C_gpl8q!;?P5bd7u6~ScV1F>Q6jX`--HY
+ikyC0TvUqhrBJKBSd34aw;^N3p-0*FshGBt6QKx@a%M3x4!>DGL-<Lf=2f*G%pyL_Z4&xhU8@QdRzsxc@_HYzmb+Hfq1O@s!T!f#QGtQO8xjhf
+2&_i@RoJ0lIW~Fv0Sa5>4~MdIn^GJ)Lchb2@m$bd*lvH=?mm1PQO*itAEF7(ZLVy;jG`X?zGiR)-(#}EP6S8#XJUv4Fvx)@sw}Kl_~G!Y5%erx
+g6>`+d_LUSP#5S>CAiX%cl9R)+anrt5IX5iJ7BLqI6TL*kyeqhf^NpFKhvvGmYbEsZFTAv#kNYB<k{FNt^>%OhP3H{3j`NnfrG-*edzh;J8z{*
+XqXoo5zR|lI;p$yev|i;kbR7F<7R_4iF<9N^;n9#aI~fN09l}6XnJTH>$x{;0ni%=cBhtrf2UD^zdD6mJO{{V;sN9q_T<eP*V8ux@u*ZB)foEh
+4T=xV>DTT73N(-Qoq^*qHa-r%078*xb7aXE)Feacl^qdMfSMTOU8wBxW5O1ax%dPem|Z-t2W!(ORn(0^4LnofYl?0dP8(kU%0<t36z>AM^RhVr
+OH+^_FAsJMXSQ|Kss@GE197FWo7Jw^lN)_wn8Klcmnbp|7)6(ndq>0Su*P(0k1QT2<%BjFTXpL#T-xh~BrF`HlW)Sk*b8Bqlq?H>uQYJ28K=9f
+iWd&E==~=zZ{)imwo;tLfetYWvvI!3^ef>jfxH-!ELsP6vM|dK^r#LuSOYwo8D8>=a&lPZ+S;EOt{~!%%u%}zF-VEr<a;(vny&PHs_{Rs-fS;W
+Eovb6ydABDlYLRA#<ukZfh)cOwy<Q`0wael-^%}_sJW=n(&!nMfyGJHt^&L^1SS<HAqER`$x$*E!ck$jG@Qwh;nec*lR`^>ST!OX4YvrJ=sdM1
+`ggHBP+k}wn=_9BrOg>yk`kG-%L&8P8L(I=92IunAFqMetupJn_Oxi&jhZHYQ;dd5bgiQKD|oPapWSo`#K@&F(J9tdBv*g^D^74L6-CmJ(jR{#
+ueR}#jwQaX{}wWoExK%|iaH*GBOH#Rsy+tWzmiWC>P{->kAIqnqSX?yE@t=4;!qbvtJ?X^ZJj2wjTrgMxa(Mo4<EMEKr2$}@U(@jieXN8FuWSE
+#KWcYY&4v%i@1FYWPF=r(npT<&m5x4Qfwh~d!@BdiOq)<hD}gIXVvLOSDgHorpCnC<`>n5=Mb*Qn<xveIIUCsws2-^jH?m_?mCplA6nw$)URh4
+XA8$$zoFiHj9`N_`E|)f6}6aY42;^`C*>zq$hM?;2Xh*YMBAw~hbeNUQd;p@QqQ~Fcm&O7@ZloB8=37UXy()a-m_71ac^gP%)~0^Xx*w5ZAfrH
+iDe9X^DYF}0~T#;ha*xj(+GxX8Mm-PFbT9fRv1J$q_vsp8AOC(!D8hSpopg^F1(3%E_L|8Q5>E!)>(XmlJmEq*0j>@!5HYVtlZZfM`ERwpLI}k
+3RRBZ+f<9y(bJYm8LXAMm;7!8V^L<2Gx=`Eldw1!C1(*Tg~vXK`4=+S2;*21j>KzN&u{$bdJV^f103-PQ!v=@c<TVIECelvnZKhA#iaQA>19O9
+rTL0T$3N21KEPP2WQW7{%GJTE2eP5<d#8|@%M3p^55FGPt{=x0v-#LnEKn+<4Q0`kYP;U1d+_Klj;yE-C#ML&pl!atoa#gj^FE0O1iKbLTl!NP
+fuRao7oXU2%C>S?^D+p|7}kPF@sBsLI2NrB*KQvR=ZkN5IpUz_=HkLl?#E-KrPGvg)a&pZKahnt6#$!M>1MULIxP7q4FQ`W0vJZr+n5OgvY-Ov
+Zi=<{|KHZTC26k1Kze)eb4`SJktlg96Z2^A!h5&!%LMhGo_Xl%D(VK3AOM0uVkKT`8MCYJQd+CU7Py^?+xGf)DnoX|FFD(1V+>Mxo`QC<H)7>d
+JG>1z_9@NuEUE^(t*#9VSV2@r${M`;=Y8Ov*nX9j4*=daIP9iuD@du&Hbs1|_JS5yZEf?;V1g0yyU?hjaGzhp^V$bK^Q^tWID_u>xi%{x%f1}(
+$9Cp;%hdv8qA>HaLK4H75AE2zv*KkFW}`Ify;95eG+^wj)HfJ!0S%=b=DE*zfiiLhhZa#%(H<OR|0HRi$41<3m8U#?Zm83Yd*?XJLhyRxoY|px
+Rd>el|E~bpHGjVYuGB^BAHMnA=hi7wc~pe|l^CDl81h+J$4&Lz17(+*zdNh#eyXtaogK`*!L#nlN)6cjwxjMVC%mZ>JPWZ{feASvHw=~zoz9==
+Y9E0_BYlXC-7Dkt$<n(D>YS)fRB|AD?9}UmB)eLn(r(z$QGg$3%!M7!+N(PGNEE@nt3J%ys#FBTS|3PP&RVV@;vDzZJQd{_^Zm<fs)U_urZV{R
+)dEgD$`QDaRsP<i@b|7(MYMOZwX^X3Te!JUc_eT*gyHzF&0l+JoxqNq8?KEKonx%3fm@Y$E8jzLbUv-!^%l;=mHOP~RFq4FE>%*6QEINWV?+|p
+p9E6D)owgQ`%#jZaeZF&=@VqtI&(3XN}6ol8!u(*r2cpb>h9f0Ybl3#{TSZv&TVT)Vfh=|-|>}+mAH;wFyrwNtoBnWKeg9-N-`^O%_v}3#dA6e
+S8L4SZ~Jh_aV~F1**SMvlL<jRz3sWqWZqP2lJvR*Jndb6Rpzs6H(9-$sdsnOX`HG<I9S^ef<y9oAMVAbs+{@C{Ta4MbZ(lExR_1~qBJzHpMCAw
+WA8~?9Q6UlTp#}a20v<X66|uCXC=4Uno&Wf9eh+^RIbgg;i!0^YgaL{UaVM%Srzh@vs1Oc=7yH9@-h+BKUJGbq^)GwZG^3H6z0oql*ocw&k6P}
+Uv=2UWYrt#lwiod47u!UIb$D5q<F>2_gs|1^vS?0|Izn(=cr7-%VDTc|KDqeKX;CQ9}`}4^7%Nq_z#)qb0=aKO&IH;YL%Timu5urTmf~DCjjI>
+U9ZqWgUlb}_qj}fji!+@vj2U~shgv_QfFu>kcRFQ3UBHE``nY7YFGcEr63_3S~q=+|J!#R)?Yv6cYepLtBRV-D;+=Ml7wFyUgLBe<bSUPU?f2>
+|9$5blt7=b|A)@zsteci)Ag!@oGj<N-Tzz?fRb||eNyt@Ye&jJwVxhTCb2Q66=^d6Wu)n&K;a_)a8g39gNu3f{!a%~Tf!4$P%K~D=hBW|5pLPX
+@0BZe<rw}P|8(IM=`%nx;~SO2OdSa?{NGlPQJ8d){&Co-F$pqO{~51jr$2Y1QJpyX`&^Gbee|zu$qNT2$wk+Hu7&rUDlnFznSa05TM~aRqqq9n
+ETpg`kJv)ab5FtCI->Vitb|dFWUbiKkJVG*q}f+BgbVjwEA%m&Wq#`UfBwf2mb874v!S000dMW+&niugy;jxoekd4Ku+v-M<7dqn(qI~{_O(EN
+WJ2)I<f-z;^k+Tgxnayf`P=9JcI^mg_b-FA8Yeq*QZC|GKJ_+}sXl*YNdf02eC#>@6^D;&T)x}qyZv)b+Yf^<p1%^kRpl9j=RM>9aLvzMKRu{R
+_M@K59`gTE36W3#?OTanS0Fz7zmon5wzKoF|8wcSZUYm#MAUzTasXgeTjQU>QUR>x>Q=v<?p5EL$L{v?%IJr8T|Y*SALsu;{SnDH&wo|Uv7Cjm
+x}kdhb4{Y3_|et>84@|J2#yT;N-o_tCvRRj+wZcjpk9Ig{|EzHx|j8rY@qK$m$R*W?tiZNBgwjx_)?npIs1R+nNx=f^?CjkxA*D#YnO8*t5eQU
+%`w`Kwl8dVAD;+z@;{uPTv(?Yj{6^Vp|B@MFgb(iM-D5W+55Bg!}#&t3?DKHP4E6k{vG{D%K04s%0Gi15cYSpf7M0y%nF15k&W(nAfA@9V7CCb
+7xgi8&@Uy%bqj3nar_zxHoaXL;oXR~|LAMuZ8%%;mrI?3>*U18UeezYJ{;G0T>mN&8QMM*{nbi^8Rg@T|EN{_f2jCvzCQoUI7bj5#aiv(Rn#02
+r<AI1<P%<#I#}cSF$SG5S@p}8D;wo0=a?I!_b@`xuYjo1pzmud-{7t=_3rbYW0w+}6}5WVoRc$UY}Do*>uQ7h=({R=0b7mu$&T&DICcTh3K-ZP
+lN|?pB>!V=#KA)Kt8aba9)yhqjKdzropEy)KJ#_A0=umc?JE>sy<WKCjjqC;3qpP0)jaP6x;69Qxr2r01_m>7kHU`54J22vE>T8pg9O(2Wz*Dl
++Q4>UwP26z4ewn+qgQZqukCKyq1M@geF554068Ut+OaGA)F>2^<FVOq1Z4I&oG>}&r`CjF_Iu7Ru(Q6eRdl0aM4n@t9b*<gKu+`%DgJBK$u#k%
+`0m#~dPrNf71*KmkM>n$<duTf|L&*c6m~r2*qB7K0(1f@`u1*Z$ly9a@owW<8yNVE&tBe(<a1OW(hU9G%sbnbPr^5h^XYJWOMglNC<xz#T*>Wh
+<<fqI|8>Qs+*76{s2)8f58{A53YJa#Tj%E4`BIza_88l`4~PG%ep3dpr?!_6-TvbI%azlITRML?#6d;l2)DqYi!NKEG>phWIoE@R;^HV^Ebek*
+5HSm=VwG7?1!m<&us5Y|J$|MR%bnoM<Jx+BCy54qki(-8e*}+DneQvEn+#t(b4o&X&|5)F_wz|X8t-crn4KOkJ6Vk5=rUDdc%iSXga+A7*2{nJ
+PKUGZ=dz#d*(sCc5?lF?M9OVYw)40uA+<7k?og3XxZ9Pm1kJMP3*3dZZr~dt_OS(q!vU!q9?GW!&4j1o#8PKC{*SNT)Hhcf;3z<30vYmA$n&%9
+Y`f@M4x^48SDa2cbe3qX%EvaK$>op{o#}=29{k03(2t~7mocW1xZ|q(b9_b_1JCxd`iw|{E8(SgW9=Y?d6y5eI;;tP0-E89Rdqi6?w_0(d>A51
+UhB$xt%88}mBSxv3Kox{!{ts}|6ww@>CRdqb_3SgzVtdIpY~>|xMt?+mCz1AJG121K6(qbP8oelm%9Jg|N8sC{@?%W|Nfu<Q@Og&-~Fc{mDFg*
+`=<eg-nn}JQe(%kn1AnYFB^5XobPk*4eymd-FyB`wZDHKyy*Bl{;ofD=pC9rVPc5R#c%CT!~L$lhxhw|_kaC`rTV_}{pk49N8f(F7xfe*oqzAe
+nHRq*?rqTTFQ>hKTzurUP~JaRedPV~{u9A(=Z8M`*Yk~6XS}n*f_uO6u8Yxf?fiQc?t7VTzbfMWOJ5c%yi2+J%lg*KC2xbiuCKkq=55gTAOH1!
+{{7xK{PkD=&id;e%b~9$s$Mn!UK4%l<2(7o#HnYmK{-s0zW%C^w?P!?>#tyV8${9VzeLXSN5ItERekIwK!3d(f!82>KZ!+mnwI{@mh$DO_p&I`
+_g+?h8$^S?_sX=lK{PD?B?9h0jN13z?~0f&4fWUYcfMcM_fEe4egvE88h@|WdB4i{PQLekghTcB_2+tj{llPqzwomBsjuei?_bX!vBuY-U*874
+@UG!YAA3LPzur&2U%2vxlMbVnUpa8`1=j1kNCYdU?8sN}>+<t=@kxK=fq>_4>Dntq7hk>dk#`}jmcQO#hZ+#1?<ZefeCfmP@M~(WVRGKDzt_%m
+_*IAtiV!*q&U+1kzgGs>f_n+LkH7W!^859>sR0w|wGD14!lro5k{famDerdwh8$GzyNh3tgZ1}{z#DQ<e(%>86d^j^LC}{)01{H3_UHP0AF<o{
+6|fKV+=u_VA&DcIXT1MIVEz(;Z=1gI8qE(R;V64Q_$udHRGFUl6VI7z?}bN~u{aozLkmhvy?MZ13T_P>^u3dJKor>^3er>C^U<WxFE#sb{eIGh
+gYePs7j35VeLIxhcY3eOqW<FV_cIWO|N3Q~R~N~{=A0^Bz9Fw2Cg#=+?`_yf&?aGqT(w9&-2&B<mY0}zhG=A&#7VnCHdIJ39uP`=6Jyj?I^t22
+jD*&gCZ_dmI5kvvXhE7o=$|t`xJ9G<NQ{~~(d+RIy*>1bLL`t(BSrJOCs)xcx!2cj5l=~ELw8Xuf!Lv(_jKQb&~N67chNu%oYy3rbyq8jmzdJy
+kF_CC74AY8jiR?_#GCJV-}g!_MS$9*fX-Kl(fZRTwLH3_mRB2Sn?VnvFAiU)r}Sw^d88NJ<M%S@35y(lixgRUfn}mQG$l+8R-iJ0xsTq?YN2Pk
+0(~>oifW|aYrpBY^n;dH+{u#y)x)|{ED)*@b<i@U)<*78Mz+xCpvN3PPv1lDBFwn$ofzbYKs>pN-Z7%Dpr&>FhvJ!0AC@yO6|clrLQzA1K-()*
+X-%)*H=gMSzDfEZaedL3-A~;ooh*9ZEu#uXi8I(zbA?{&j;lufRfzAMxnt>y??BTiM4wjr2EC&5OfO9DD_r0Gw&_LaD;u|6p&44Z=L*e8Vx^C9
+AALKE8jZQQ9czGl=#TEjuF&ezbq_xGgl17`)p6-Pq5Hgx<|XQ$Y7xCFqmJ4V;utiGCZw@^Anx1HAQnAKb`7+L9x=g7jwOYtS-0=9j(Kg8_ZH@Y
+&pf{2+T^Z~E8<Wl3SNAFbIWqeOU50NQF0J>XW&tE%(bNYy~(|0bcI|ik(U(Bc82%X7elO-$UC&G$+|-l{0_xLP%4gq*7YB1A1#x%TlCj(>%FNJ
+Z4Xq}aEmU{$2p0%zdEIK%ckZX;8&Jdj69+DmieeJy{mI#p*j~zgb4$*ACS#D?zBL%_2Of41(0nRSw(&6FLwf~_t30{T(lvCJ&^k6oI*{h?sK=!
+kf$#nG4>Dsf}ZAGL<@C2yNdV!KT|le%TSvs!@`y^-uUa!=v1PE?Zg2+MTfT=$EJeq1H*~sB#neRfm5vynttv2Q({<SrQl~(R1j#q@u?I-tvot;
+IvirI-_)|Og)O<YB~fS*NbjkAI)sNz=8CG9+}N9XuROy-ULLXOUZtQhmJ%0<><6TNty^C~Kb*u0sjr~r33{MfGNwe<BnIR>Y0;G{dgnD4hQ@R#
+J7ZXODt1K0r{!-x=l&+)5e+3|4N1e$cD}`oxUnZ2y*OVD=yXu^z&#Otw7j}T^|@$4pUB@Lq_1_zWW{89WIex6y>n|fg%aKWl&>Z@IpIpCmr9cW
+?k>I^(XLTd?2>cr6-1;K27DMPrCHs-%SUw(n$tLxqJO=F>y;~yo|;;wcp$<wplVS#v7M6wPk|sPdu)X0xTo1r>Ae5S`xS0;y`z1xfmJtOil%<3
+v*#vF?)E0cg=S-eK^q#LTZ4y5`tFFDX6DxR5J_^`@aP^9PrLw_G>jU~>8+xS@u`2>lpGnN^EC=IXhuDg(@B}xp0<^-5OeY*#>2@w#K77U9&EiP
+qoaH6sTK;n!j0v|yhrs}-_uOcc_wY-+bwLPX)){cKO@|0?oCnq^EtY_E$W@ZkX$NgC=1~Im8SQPYxiVj<PI<In&@}e;vLHEzb>p&44BDy%zR;_
+MZg}D?JPUJsbzNX*wt;YEG)9Of3IogV0?P~eqAH%%Io?|@75bnMpr!-61Utso)Z>@mVxdaNBBo0e7(}jIHAh7*I#P&cncfj50-rRcjap*J2m~g
+(-U#Q`=xx}v@K@9Ii+$!36O8Se72z4bE)0fJHYhphGOmW-`x%(P_x8Rg@X-<<{3Cb5!<Kx;xDzjKmhnUO0L!HX&T-34x=QBmY@NNm7t_(B&hPP
+xlP7j^H6lY8!ye#n41f4{RUr}cM&zOwiFhXMUHZP#oHQ}8OOy%?{0YahHf#;<)_fXzV`CB93JqE-Xjjt(|PI)by{!D-h(G!W<~G5YALg(nO*w&
+8h~A6he4$(Ls0&5{?$Al?<mSo_6oT5&6`H({i17F-Y+M4t!Rin9-gzIU9=rIQ`^@CH&s96@9B)d^h$c)tb6FIx8(0V@2dVg8ENJWi8*OCAe6s)
+F_EV?aR+-@ZHaXF+8jKru@!vtA1rLnRezPYr(UjXE#=9QZ{Zyn=LO1Pte0!xjK;1{y7fqh^_TM3r@Dt$Tjvob5;N&N>a0QsH8AJn?j4@WG13{`
+tzi(p%R0>x?^gL<W~TP!%{uE7g$~uy<S0Y%59wf`ph46$sKks1Q_nRvD%vZ!Z}QG6DEJ(5_L*+ISv%Lo#@S!IY4bI!vX|ww%VSd%Q(74&I@|qI
+P{V1FqNTj_?|nmjM`9-Vr>^uzkLmlO!>5_*v+%V&UxvH{T#rtww+2ZP2A8Th2)$REHGH<RqaN8qw?s6e-81vP>79?~oZs8zu0xU4C@OhCl!X~|
+cB8~gfyF3lxESQZO45$YkdX?n)o?7<WzQ#til_nh!0K$&E$5%p`qd(=PEP{w!2^53SdQaA@s1uamZLE>8Dn{3Z#z!kcPJy=12|x;kqNtVkDz)6
+lb|WQ@-4kxQ{%Ozg9kCF8FghMbhM=*u}@!<r6=@c=z$eZ`tEQKy+hy8_r{82KsLjBrw(Nub!o;FW3A9AK<8I?VsE{@wZ7AiK`GWcU21m0=)8T%
+e=y|!aD7Bgxu#y4@qDVsDqO0u$QbBa*T`v{aOKKqmBG!uERxsG65N(*zc>|Lr<pqARDk@nV?ka6!5|2!sd;OBVdf5vl19r;AMKrSkUi?RsJvFj
+Nw&_+cq&5gT^xT7#wVDM)u$P}y<zb9X-lnT;S>ra)x7Dlt2*fPK3t7S@7=35d+MY*+q~IVy17bt|AoV8dwKlgbm892u0W`TnXLT^2Mrt$yjvc*
+|EG1mIHJ=p$EsgAg!K0Qik#7}5)Q9Sc$pa?ftDJ))o-_JN*Sfpgi*NK*{!*6orqjaZx*ytq9*#7+04jlhLp@aV*||$jn>-;-w29Xv6+US6jaU-
+jeBmDA*LWTB`rJ%6!Z4Q_cCX2jrinUmtOyugr2?(pM;O*q0<Mgxv^JQ_X@o1jP9&kVV7C(`TCK!qod#H7A>O5M`r`?lZ;zIR}9B;5U!-Z)xVJ=
+1Wm}ROO)Y!#sB5ueHVTgyRq+mJHuqYgJSd)Ar5%r-{<G5DIn`h*+zX_xl3#$_AnxVaI*fCn=rj)@)^s;_w_E{rK$<4c&{JtRQUWzl`S7xRX0Wo
+hTglc(VsLgYuyH0z#q-x2)=-(5q6|MO#A(3cnmM;n`P#>)S(rjVP?4Pe}7Ga$@M=2TWeA@IYPa%kXPy|Q=zjKTlKi{Wsqx+^*lbQz*RjkQ}vs@
+yOIM<`9k1cSpqJ0yV7-XemE{q5x_#r(9m9=v}tk*4vQTQ>b#f~WZ)JJ0>h<~No$TaJ^k-g4mQRbS#HwJnoicl<@K;+uU3mHdMYSGj;J_J@j!~9
+WCU3`N<mNdyjR-J$jWi+->m82?5bxK!fZ&8CZ@|OoR)}MWm(^fS>npHuSqLVYoTYwEB*47;z;vl_sG&2o}Q5YvFsa`c?dtRRmD}90fts5G`<WZ
+cHmU4MdmA4S_#1pRaM<U?h`wlD=gzDU>!Sw#oO<D(N4w~=sMli!&+a2j0t)}aaZb&5#crXngnIfIFVf~LeqM*wPBqK;7rL`a`TJ-*u*|a0*+f&
+#8tyhDxd7hw3rpN?YQWU5p>07TERlKGM*Hx{bd>H+GSykv#y~a?y%6(NuN#vCE75y6;h?_Qk9BuhNxO#OiBCGhw_c1gpPO~u$gqHbg1qe(P!`U
+>L~Bl%C%ShUe*K+R^xlJpzjM7^VBrCfX|mGg{-v-1Mp$b3@iGKT)y^~VJ;m__mVMM<D(XhpxOX@5L&>Wizq)j!IByu5>l8AkJ-~|s71A0cI|4R
+SOICCr8u-GI73meBr)MbzV6g-MEDIA!}CYHTN6{g^P_LR*P;hQ!-0_GKAm<5`&{Wp?;nV=w@C$5Rhjx>`o+!Ga@uOJ21K}ofLd&FzY^uqDfV$k
+NNSzvFSS0X0aXeT9-1N-Pkab6ak_SpQ-ZS9n>jk4`Ib7ZuBy`*L^g(BawIc(x#J*S$*X@7C@m*39Iw2B>3yl^LU#y@SNU27A{`t*9GqZD|Kv17
+{w^;dOJ|?;Xp#;Dc#9Bg_}LyLN%Pr=Vgr@FDTr+c!ztcc!QEOd5z|ss8VYS<?W)nK_pM#x`g7W1<0uJj%>hnMa4a@uFvv*)2MbU{f!pIXVhz=!
+_bNws-t~UvE~}0eg^7nl%*FI@e^VNTfi47}rEn|WZa&m>=t;#X#EsRsNB6qQq$Gr<ZQ_Wuc+;S~Yx)(8E($OB0YR||xayuy>GDhSB^~24UuEUX
+0#%ldOBD?qgjxr0?-0vcb6V-B0J{toiE+r`>>n2A@0)ZAuAMA?XoZ3eIaLR)<(2b94lWy`GnsvsfSd`6BC^|vwWP!L>(3FBw7i_eQt>uQ^ZE9l
+aX7v5U+(OZNcxB3eb?Dk7|E?L6I_xq0%fqumDg*Wlvk*@E5~<95-3Ygb(H4JnKsA4@Aw`XFY^l<YFSKj*0BSf7~T(RZLBjZM`}k3%T-^vuK0+l
+e^)81mjd52^OUO9XrUTLOAwP6){K<Djqhi=iK9v@YxQ1p@GhN>3szPTi%9OZW&gc&x9H}byi1x%%a3)~;wZ&Epo4S?5F?aJ4{2qoX!m7HcK9!~
+I>&+~q$qv?&NrWoDphR}GV+Qdc;jTHXbrw^yk}aLj$dU&SP<&8N1-g&=6ix{uBeYQt3|24(rKqRiJY29mP?D;3HA6XS(WVy7l`xWVI-AW#MQQU
+kr|xZVo2edu!h5Zff4o27vm{CrN2~3+8OMOu%cR(Mk_hWu<M}eB|sfAp5}u=@pe|aBu6V(B*x^B7MpyqijL{UR%=uT7&OjvKdfjK`5tcVDfonn
+%t-!XybniFOhRT()~SILP}>T@Qh>#9vgFfbpq^fn%!Xi5Zf(h=^BonV^(bbN`WwboRgu#h*(aHWgb}IYV}0)^eJr(lpR%KPO7E4gUNJgWl`jW#
+pFDZ9)+ui%JPiKOH&&^$xxcltdO5Gun$p@judF|<;K32a%t}_3DPa&GE$o%j6AHvrEL=|i<v&G8HdZ~W?VVB?@UQIk_f=p+u!EBCR<Pg&D&z7L
+v5w79GWjK+p2DYW6KPTe(RUG0V26lY4O%mjMqWit`bt_s!CTm!8ds@ImE8`Srix#yO)JwCIjtQ}be2<fybdqy!iBz4#f#Z=kG3C-rH-69=G8f_
+*Y?s;gX~E(=biPxI6S*?_*l1!zC$ZrE1ubW=S=q1d#7`@hk^+Pu@M9kv}jf|YN+Lla@A=?W9%eeN7m`YL#1BNt$}aLfr&LLIiQ^Bhs{2#Mtj6V
+GF%~nE%!)*2(8(er@k&dDSkM%gwZ?nzBAuKx`^$)0nzEA90d(26Y25Fj6Z>2`l(lp%#tPYj3nj-A*21>%Q5zT>R>{ScuAzg9DAVGhc$lIwU)D1
+tMnQ6_)?hW%YX0OyVR(xW7UL2fH#-U;O$6H$wVAN3VTErY6E(vMZ!tK#3?#jSGq3EIi?S&bPOtY(K{BnM+PpnL)PG*%bX|~w{hgJkO*f9@SOUh
+^?jASp=b2$W%)2MnIz#9r_1OmRQ|r?TTq~&ElD2KT97v!Nw1E|29YgtvKmxgM;JhV7#^`Vw2zQ9vz<gtjZR8++wBohuOuhlcR2yxhO*>MlTod=
+=&WAyihYg%2W@xA4}!eZp_aVZO)Y1n9J`aZwVslMmGyJhQ%k=|3QF2;JC60Nuw7yy<eGkUl@PHE?rX!oS?)L*ShkBSVp%@KJTc<P;Tn1Eb#I~)
+k3UB>NH$8qNmg5aPC`lFd$eZapw#wD$8elDV0kHE0J$gmcb05stDzGT>n8=)B1ErjP@q_{Tb54Vqixlz#<Uu+eI<oOpIUvQFNjp6xn#5Np{3q~
+q$IcxGpFy3mRxSqCgOKy`Jw{^eCRNFS)RRn7hDChSXN2!p$NcJF8XGxLwqhnNT>6s<CBS%RZQ$1xyx_FgFRSijHmebT>}C+F?#nUlY(#=1qZo^
+lG>EGw&Ye`+k(<bwsbx=_+<Bg{&^>3dr1c=L}_X7_C#bigt3IbQNe`Is)xOCLe#GV!GFF?e8Q?iEtbfY=rz*q&^>oYc%FxMv$BP?`)9opyV`Gs
+l1n}-+Q*?fGR7o?1ykv|*9cFUXc}32Z50=Y5S9mrr}QnEX@|_XR>qgCErIu^xVEe*tg2hhKJYnkE9ji`Rc>484MIM8#B(DQj0iDtO>?Sm$0PfW
+ibUvhh6)7g12s&2O`r_UBf@dwykT3x2ulpDY=wL-;#tv_Mlr><2+@Gz&-WkV;Ib&xruxSCyAh}gDw1$*wWYakOa9@YS2jMc5u-AekI%Dt!z)T&
+_B71*y<l01=Db@E{{iu<Ez)2!J)ejT#K&2J1a_BvcYv(6UJ`^7wFcmnLNZmH^<W6D7=o|rut(%>%qIQ_gtG*yx2N*)VVKB!q>!hE)#~l9z9I!H
+;{X9JgH^CMx^gBAwBc`?Qhk4}WGW<CC3JSetuRFuJB~zPSbNJ-7A*ZxWX^DaEux)ha|s>?u(ychE$}sNq%OSoIrNz82=Wr$`QF`*+@n%y5C633
+L~Uv<=p0fa-a7?x$(&f5BjN05;|uwz0$k82+7y8}BJxoJJuR4{y2mZ=3S@l>W&AlxQCw-U$-2^4JM~r!aq+nnz=<~-cR<r`$UaTD55hHF^6Vn8
+?#LbCLSY0t%0cIeQ%0@KLShQEYUB=+`s3T4|9AW}-*&C^!$vP=A;M9D5r@(p5v>&0^^T)}E?hfQ1t(7h<mqfQPN550MAHgi9hiD2?oxPx%nUy@
+9l?Z2EUEaee}t@R+x15#<2$Ezjv;_2TUn!|E)p>~1JuEc1J;O<Bv^7Go8Zvgrw5!rrV6ckwLa0YNcF)ROY+WR2tC;v@8jNa%KL-ur!)uqY_J~X
+DAzqc^cGtjNNZ#D>mFH}DyKdU?>U-9jYN*)FsIV3*g+m8<SnowToCAH>5d5W9uIpBJL`zJk@VKP^^JwNQ;SZwWJ8YL<G;{ha-aIwN~a0M_#sB@
+@gc0}ei=n7$)`U`?2v+czCEq<<vT_ac@~n>VtQbI%vgR16@&}@SKx{~60(PRGnSxsoxEq1sF6;PZfFT~Q=ovX=8GVP?4R*z$*t@C2p;{1cP|Tf
+g)b`RP<E$7*yIM4Z%7swdnwzKvKKX$s3h%l<gp{9>DWtDVL2@}nxOX)I%02!&I~c|qUCNykM3I>oIEx9gh~veL_8xMXHFcWmu=KRo5YW+zatzt
+=I`usZJ*1OVylaeqsOx6Wi@oo9%A&U?XecTcgHxO51z^XSV)FSPxg-4`_=iUa)`3kY!6{WVK{LB=kPFv24KmZ*?%A^<l8vTd`|*q$n1cldW45W
+iHx7qyGyxg#Dte}oQ~{EE#7o5Mg|eGuNc7K>JgN;c0)2d5Zc=5>7;#dw&}g{<-ah-Y&BM2MP<u97A`$|Qi0k{yu#YQUuof8Qu9a>(X3spMBKE3
+P_(mz&yqo7Y4f;G@{Bn`TBpXc>6X$1@!@az^W+{OX<~3`KV~H+g?Z_`MiR${ncQ8kvU%TQs6zq7j>8*QMSWkjXH}@I?y}rc5Q@NdxYY%I9(FAg
+XW3&zP3LD)@0ZLo`X;r{*G0DvU>-{iSw-(3=3KcYb>O017$SIZQ36mh*eeVp2ATKgYI_d`<g-lLz3%-k?VjFwvZ*8q$D#U>J+XGH!**JBt&(o?
+&Z<UikEczBn>^PTaNAUqY{g0`1COqVcBC0`kx!>*dCp$$3rV<ot#MU=lq^^dT16&`n|oHE06#nVC*CTLt%W25<&#Ch>-<j=PRHTPlKIXqbi};!
+NDTCaq109QNyr!XDKD-A_DBMA)KIUugA)&A?KByc<Ba*G9bxT6Pxa^EzDPo0=gM>Mov}2+sguV0ie?Zdt!9szf-f}x%$-6x;b$}l-v1}#CNoWD
+7<veUS^;SD@kxU3!Sg4MloYf&$0WOu)z4uA?2bHd>4kq=-1i(u?f7{@Eh~FOnIh+w=aPvRiI`Vpg38*mAJr-BQ6`U#7fB^nE>aJP8G~!0dnfl<
+*2%zm4I8$8)6tUR*=Kq~xa>(gkr0v;mLz_nBef=)YclGScew>gvbv>>Wt0qmWP$=%pV}@e=|}h2B)mG@qEh6p5`w|Sb***yO!K63Z=Ff`>`nol
+;$0j37<00GWC3w9=J0|}@*ugYB;ongnsiOKD#m(@GJ9k!wN;`@nbF!SNSe$Xblg5GltT2f<nTod=9ql3szjSliCYN+DWn#rT8dRhOk7#|HwKtm
+W`xS(MBw=|h7Et|Nm<6Hjg+2+IkKn)=%hNh0-ZP9zgiYfcm1<#wMz-T=FMFOiC9OXRsHdFH0^H02y#Lpc(`WKFtDTb*7el1Ieex?8ZSi3j0lsH
+OvcXR-7XoxjnT6iAuqP<ctMQbEEg6ji<O;;-l5);LEPh~KvhfRJ}qOhbfU5lR#C%RKmsE*j-q!U7skVdYh7Q|J7gZj43TjmH9WZwp&%#b!0fOq
+dZLskqqusHnDm$BvPIzQXbmG<EX;UuaM@Ad>#i0l@PUWK0+{Dfx_1nPCoNLNR)Uw8iM9&MhaDHg{xFA|Yujx;_U=t_c5wBbQSGgS;rZuE@e<+)
+b32H8x5~f;?+j&Gt<IDp;pYy6p)XjO$(wozU9-2v2E7V*bcG1Y5$2;e2~mjz38(Bio6R4%4?|9QCAep0<IT*xT6AShAFo>kVZb|X;%K2-M$zL;
+95S9st|i>-s*#i<^ctb*d2nybzpdy~kCTiI{8&eguGE{<r^fU-L#HUW0k^hzA<4QA3z`Zu(gBkWnnp$HKBpoJkA$@8FNL+~`1m<1JlmmhSE60z
+tbI5Fl)vt(_)&sV9aTKai^L|Y3<{>E&QDOo1jwnctWO=X!(+mJkP-y(q7DY%4UMkrzT_pShLjRzlzQ=LdF`DP2)0J{sK{g4d(JDh6t+Aj(T2%a
+cr}*BjG$5|Mx?5E={zDjZKJK6*-6Wz?Pc4Ioo&|$QP7MJL-^igv>nN;yOYbOd^kb08b+3kyc_eL%shv*9m&X3`l{2bI{9--HIq%V^U~hgK9a8G
+R5Ilrk%V+XjFV7iPkIfhS3A9dR1&3iBw0(T8cNx4(viaG6y8dh>$En!2_=0H?n$U1m*T3JM*F|zupoj!QEM%Me2$CKXjIsq!fO-<<pNng!8ja=
+;av@9wU@)6TAeHma5Qv&%DJTQFv!t<T6w<h5WI3e(-I#taar5lfbGqh@WDy1&yRI(;8=;fVj&dE;1q&I+~YnG8*zGaiX;cKV%zkbb34~cz=TBm
+=cQ<Nxcb~q8_(-V1k8-vYDvxLOu=ElO1dH^LuzDfJD)v*RD4=EuhL1hdqytFVux)ZfO01CWXAu1n)0z0-SN3TM~OPg93+Fxn5=l26)2vAF5C*p
+J3A^^%{`vs=7Vk$J2~`}zALu~<}Mz`9w&$#12Uq08i1IWyhj?2WavsXC~67Oll68d&5?vh7gCp`K?O+_8C6DEEyLkfja=5mBa=ZoyjojuEQH}E
+yg0EjiIt955zjkUNI$&tP7)=@j<ICaC0Paup+c%1jvLGiC%RzqYVPegqtpP%g}q%8YwZL*Lq14X4@lfF$R1BEv377O%3-GOPxdF82Ivfi<@jD;
+Kn;EzCgJoOcvo|IDg7sNkaGaMXz3dIY2*#w@aVsKWg{T(EXvwJ*NDBV_v)3BN!?#dFHU!WOS;K69X*0*9j9g(KpX*x#Mhs)4@m2h9<}ytM)tsE
+%z06?71$hb3+WOLwulhr2a}$}<Gi8y=nbuJ@wmt-JHrS_-*xYIMlj#?I#P!30M%%qbOa}~)|R|kvgjn!by(w+7{AZ&fEhi2&OSbi+NAsXUiSwo
+e6PlC-aFF#`rbg!FsYiS4J?udCO97hioY)Ka=LhZ$;JK<pX~0g;bK-Pf(#8bxC8ed1fQgH$b;|9#=ygwyyi<@qUR@7Px~x+OM-60WJ3fwd`3($
+-SmJi8_2-@@<<<CcMtY>L7G#ElDfJd$jB@{bk-=&JIT+=d3G9^)3qWwh_og4#xa7@6M_k#Yp!PK6^yYb&rfgT`w+By9=vK71Fwd)TPJo*Pdbz{
+%1T_RQwk?FOmbL_moNZV+gwP#kOJ^^)4rF64jFd+=`2PGds0iRVog+3zS#A7KIy_RA^Qx8CeTPS8l2m3MhaZFQzDWa;gDSA?@;r)3BCKJ|M&#w
+$vLwuu(N{QFL9Rk0E!v>#*dML0w-1|=oi5|8iB?M|3wnx_~l^9W}l+uBg>KM1`V;uB*R}LSOIaw+Cto6A-DT`dVha?eE=oLQR6HP(<@RZG3m^V
+gBcIzW1uadyl*b(hNnSD`D;))d)*s)2X8w{{2o8bYVHRDo5j753gh(S8#CTub_y)illh@5E_4*>-c~&@+7AtM0CnmfTT}Pl!OX?AZ|fi5S`*y6
+7uWY*TG4C<Im*4WT9cl@0X)%<+8ocecL0r)&9NOa9verZ&Qkd@(zywYtAJ0Lb6IE%rL%1s$GJ0lBI2ys_L;EB30{U<uWhNLUD)HuplwJB6#Nz7
+3cw+ZSrtGkdG?k3NdjcEEN#ZY7-)pT-U0%v&3ZhMvPR0d{<2AI$B#-JTi4}NPd&_QGN=|<&A=UHNk!HALj@TTTT5JFBnoSUe5h}HiX*5WCuhyl
+_eLqPmJUhldn@o{+-3@V?*XBsT92Rp8eHZ1=>t8xw>RPX_J)L5^RB!>0}hzUwV5CrUc$@<Ti*(}&{pu~!fy};Rs_#u7<9TVK_Lz3QVz)lppoz#
+bPp2Ve=C2@xiZa0`Ka3+A1?<CT;>D&UWfP%lqZ0)f~F<wUS6=L?<mO7>Db7#Onx3!06^zzcDQ_<<2v3Mlo=o5ITrnip+y_y$hdMc%f<4O;%$yv
+_dCBv?!*Zsv_+E9ef9j(wcJ1~e6Z*iskUT!8{d?+2F4WmA4Yqcy#6GzetuE)vl`E{zC`LN>35UaynhnyzSgrcM0j3rU$!s&Cf;c_IV%JR@08A<
+n=yUushR{$nyr$PJ4iWMd~IDndB1QR$tbJRx#Wkw7{3sTATXgj1DT|0J6{?Rm~M1f>rA?O5W?iqQm(H6bX9UPx%5h*=WksI764V`fDKqiItzjT
+-!%Y0c@bC#*KdceYT$N<Rv3@389KlT<AownN%ckwBL0mrdl(LnJiim%Mm)Sv=3rX5<GB(mmz$oeuGkPK1)a3EPAI8S07r%G5nF0d5zoQnD_16C
+J@sMkw2RIU@lwSW`|JMZ<;HwHzbjo|9-_K))t$sf+tVrfF04$YX=U0>=#8VQRUSYCB1{llN<CW9Bc$#<(D0DNhY-H}bsFnVKRtG6c2fU%bS4RE
+{iFk)zMxy&dV3*ibp|4VHekTKIJ0EWt6Jq)jUFQuKml0<bFJM5ZkX?m1SKc+IC3c<YmHpA<w(N%y3X|!Pd>O8XU-L>^=y*59)(W~$ICp<EYQ)&
+Gyf{&4;Q%3e{KlkUW`LiF)JL$QREI#oJ486)SMi=I@|Us_CCLqv-)Xq-pkP`6nnOYfd;bolBBAG1dg0^j@yn+HQ?FUz)kEF$ODTgxcR+W?N4Vr
+KyJ27{+1K0%h_YeBRdjW<OG+2&J2bnIh>?b9=rAQ-?y(g&$8b1?A!0;%nWy+eedLVQ$MSfEZTe41!IYMGeiT=*fx?^Sdb^D{iV+*200J*$*@}u
+UpXA3c_m5If&Yv<?q))tuIaypp<tX5H3<_2?2qQGa&74!qNC=%>kO36%pU)_o97jbnSQ6~A#Km-nj=U|O*WS<ez(yCmXtB1TF0bqy5|XGQ`*?P
+kQ?l6nOZ^f@>s2(J6Cy^ojIZ#z0bV2xhywO8q8C~xxk|w++GRv*KgsSUM_g04D#n73Dl7_XOy4R;IMZUZG%>n7t`BQ=Ry&DJCe`fblOFDZnZfX
+So)uH?JpUfw8z6q>3-ibSimHh5H9p5`0f>e3E&EXDNtt%qS;^=Bm`Td=!igANPufh!!sys@R)_ZV_;?AFV-lu8t1uPM(r{}&q%)A;lzI18`i`8
+j%gAcjweDW=^hqGC4?rC%bb4Qm8Y*HagW>GD~X!ieJ7n%D%$L6)<YSZvqRxV=okikJq+jJDw#GO1Sx#1!U<8AJq)*@KS<12fJ0PU3vPjX982T)
+A@JezF1oEqce(lP@E_KR<TUBbl#TV{&M6sQDFOG+SE}fEB{Ryv-MNjVUMn5>I`h6k$|AXoBSx`24tiNm8?HKhU~m5L<4Iek!RP>hw$raCXIa_H
+v~~YY_VZ{p^S65fL~D*f$95OkM|A8~`xiK%Sl4zq#A|wT>2t=+@+9<Zzpq|SALGY3YnClFc+N-Pu3r5<fbl>Eq*X~A!mzQU$LI%XyaBusvd{KQ
+#}9&=#~zP%#4!@TLjUmw;nK8&W4GGbfs_3B@!Oo`dU3XZ{l{^*9OY}qxlR|{F{`-;EbO(mo9d}Xa5)s{d>a^tlb9Cp3rBt?<7pXw!KLg~XOOAI
+Q)iG2<AMwWG$g<L!l$Kk2zGP^2GGL>3eZ<B+ja?-0;=)P^|U+j=7~dT!8UUw#7PK1f~$1gGw2sF>&XRJejSYtAys^-V&;>+WG{x(r*-ft1MIvj
+Ym}7gK{9@;Y;4+i;taB{Y?c$Pu5=m;Fy%ptS#Q$)4LqY8v7*RNGwx?QDPSOgI}jN>42m3Ah$_Is_K6Fr3WMn;vFc8oPXi1_C=-qbx<QPVB9}Sf
+TH!p~PGH9sqhJtPVEPCf5HW$JRsj3m{_F#Ec;n?^uNT-MW(f>9^{TEw4hABFVHu`)rG`Wmx>>hjt!N*WIsWtEfAk*DJbtB<_815^S|j$@lRT_p
+)%fz2%Y(qDy3Y$31u8kzcu{5{qhWu(`{a@jL1z66c}i+Z3v<X9d&m;w3&uZF%S7~Pk}RD(uZrasnjs7L@kDd!Ya&O^{meu^Y0#AshFBQ~pnv*q
+o4pXOkB=24{HUcccN@_7Fxp+n#~!k_+gRHSp&EmSybSZ33CuTohFPZ=d!W^viXAFuug}4BBFKAYS`}T_1PRzyP`M>zXyB3~dfW0FL=8~k_O@{E
+Nq_zFx$k9LC-43Hr-x_qp`O-CXp!z+9<lz@I(F;x(F>!QD19L!iuGU`bm_|1t|HZ4F%J*`YIJcuaAkDXChGd`1?GI-btwu4dT8aky<?{b22%Co
+`W@echL7ImFaM=K(R_wAzlz=~*y|z{qIqEb(969%Wk*Zs0r{LC9!coo66-m-(^TrmIzD;<j)zoQSLp3UD%aOfFSta0K*WRTQ3qh|tUP+b14yXI
+KvM}yJ3rRfih5c1*9%BBemg(hi+hvmuB6pe)+JjZrV@I&6uEwXpBKH6Q&9QvV}A7BA7y&rPT%fo<$C1lZF-8{v_7V%E=4gtrl&4FKlIYdb=#F0
+zfJ=*f-f(t$)t+t>-eFU4kAgO(7>1PqW7ou!als8f9b7DuHWufMf9`_QzpvmsfG)M6M8*})moH2n=+J9Vq2k1wir7ZL&i2CC^in=00sBHrD?wt
+dY|uJp&b@wlpS#0fn&FF-4apJTt(Dx>j{;0sr}F^XAPT+fCBp7M(g?0w>tyQZYf)O!lwi>o4(n|0r3alGzOY8KB%Cb4)TC~3Y-b01C&hYU#s+-
+;8~k7R@1k(FWI9PdflKOms_7rs)%kseWP|$r`7lN-2oo355paxD`rf8O%?|!DvLLGx9`3&7=xl7<EIyH(2x1G4(d8Uja$dHJK#%hU7KEA8b5uL
+C5bO1z6n#-_XA^neRH)5{bn_9+Ns7tA&Yx_v)O$cU7>Z(-2rvQrwj_7s$QV>(~I58b!$_A1l+;#(>iu5*R3H<CEb#BVcgu@J8S5(qxZcstOTS{
+eN*U{mlu0vXMCqe(;fKwc2L~n2)ouCn|A7B=(jVyxT;%}=&;@l?QYNyQ%0!`)BD@nH@*6#BO*Klb3b6sd)cnq52WG-JPExLi#2cOtZwl@EF0#S
+1^7@eCp7H7@xYl{ANTHnx?;`Cu3HeYxpe*XjaII&R4?Ied|vck{gVWA@cg;=-1qX-H8;JW99#HgWzo0Ox9P{Z=WS6R1zvCK>)Ywu{!;Zct(Uv?
+%_fyd=r*l(=(tC;x>8Bx*-@RPQpw%E9#fZwT2MZKa*vm9Lv(!iQp<(XEAFwmkFs@?i#hYPYj?m8xX#P0nZKxw;#QYl*$=GrZFh@HYkfUN$)VHI
+H&eM=pUm5=Zr$*izlOTHeH)6)tygtx{oD)B9aOM+KJL32>-~Uj4eJ@o>1q0N>gRiJ=3@QRx3w?X)^O{+J7|k3JyHRegE4b47Brwc@U?=$>CU2=
+t-I09+{;s?rRnkQ+w^0Zf9U}7_x^bD_8s~GjgiXqqSwslUUa^@<p)gfQGMgmlfG3e*OzUWP)VsA{boIXSs02ubfNp^<%5VkzI#DQ4ZVKA_g<Mz
+)4MW~PjyQV1jo|z&CK)EnK!^<^+1lplx&#}>XH-9Yqlu=qu*M-)@vf0JLosu>6Sa#e&&J>$}q^;pTNP~K|c_i;A2uY8PD8(^SwM}%Vv4oG&9F*
+e0}o+Ql3u6DcaqjAN^~UO(4j%-M2pXl=+fdcL%uC=hrtbjq8U7(bHLK3|#g@v-qsv-#)hO+eX`cV>`x_@xWQNtXg%8d#yJWUtGQTZJpIEF4+oF
+sCzodC0jvm9lI;(8@-T3T;2WgsJEh*4$joDTA|k)Nz32GZhY(qX8U$(IJA&U;YoJmV?Qu|`bI0)GiLN{xIsV8pI*4(FNI>$Dw}{qdc)<4?COAd
+=h+;E)bL=W?ijuBkG4Gxp{M_q&tZH%1rs&?X+1y6;=%YR``0r9snb4^kKXabJ>segq1Wz@>*FY>oW8B-?EoV-XZC{Q;Yv_ypxl-4^7~5BFJ&(&
+VzQII+$|>+hTq9BBpuO3Lwql}hutNroG&Q2BC^jNrDk+0g=Tgk*mf|T<B!*S+f4znMft3A(<}3(OVM_pJa(U1P@7fg%C;)p3m$Ne)^ZK2i}cw$
+^x9KuQso)*b+-<{v}IU1o<3Meio5NKg6#tUaNn!XLr9mQI2=+(%_bT;j_>2jm?`O1uhFrt3XQvO_of%hT~}9001ATfggAqz>&&({hJNy+yFM3{
+esyUwoW^bfDi4?zRRuP}vim6n@Gczo?ur%ekq+FLi|Shn2lcc%guBb0Q6*-*QuBIdBxi<}LC#4%T%x$@&Y{EYjPlHYhCm6;=ADkm8&b7Z>W<s#
+GUK`&C|&#9_s_Avro;cPh??Gm(nK;j<=Q+V>!Vkmb?wo+eF`302AM3ZUA#`vproTa=GoPc{h>Q!=5?&sXTXV~c3NjmuWGna8`(3Yw|Nj5<h<9P
+_w+Nz!)s`IxVlav^e)#|>tP$_>PRa?%OJ|D?{Yp}NJgD=3LVUMN2qsK7jq4)v1c>9%$QM0dT!ncQ703<X9$FOE;)~>54c)3xYBOA1FtC%MRJx~
+M{qFwaL=eaYsKTcj5X#dH4=e_OR2BS@tNX#>-2y#^eqtqYHfrQXw;jd4*akVQN$qi-f>XQPVyJHg=JhyIEHCb_;_~=VHVYR{POP9iW;fzOYf-r
+YhqHxuBC6rQ^>l|11CiQUDI*xDI=xdQkhc^Ge3a){oXV{lmfqd>WP{jgv2znnIE3r0Z*w@B1IV>MmO-A!DELvlxw8z#1r`ZMT6@43ADuLv{~t_
+`E~D^hhEPnVVgbJoh_}W*YUl}PMNEzFu8WCepf+7WKHHxeD?4IRnqos`Vzgk`yNRX%@7$Kfe$ghv>N8DC}VQ^o}pop-n?3BBz0D)l~Zq6&wc}^
+YMg!~PUHcoecdLc-IXBRHc|KH$w^_vvv@M+S*FY)opsTxR22h*T-wq|L%{j(&Cnam2#7uf4O&N(W)RpuaQ)ODa1^U)$ht6RcqBDu7oFvYM@Mp7
+;lAdFVLku2rstKeI23>}6CatQB6mDG>9$s>rBUu+`7ndst=$c#CNw}4h58tbJNklg0G|>0V9ekPFsA<0G(F!qFglErv7mcn2B>JPku>C0CuUs(
+&eyv0OrfU<GYCSu6Q_zOEkIUx;+_T7!J;$&nug)(tJKo;^4dKX<XdEzxrB!aY<b8rKfT@t@Gix~j@qeS^!>G~q})(ON6ozJhr-YvTG8No0~az%
+Z{S_tvG(b@F=zG7`c2!WuFXIvH@gQNTfY<Umu?T^H-jMvn``Lp5fD(vP-4<hB1N~|*Zn)vNKZM}vny1)_!s{EC_~R504w=xXU62uJa7f+`atv!
+kHc`f&Hy2wEDgb-v^%BYkU=+com#Z_wh0cZpFGr6as}WEj#6ae0f_b3^h&pQ)Qit9R-x|gU{v=#Z-RB}3qTK#I@$^J9>&ZGFvXMI6Ve@y1C>}S
+rYzXW+@Sz+HSBv?Wu$(<u6KAHZAx8lIsFW-mx=VUTzkdl%kVEhqW#ah7fd``c*BKkX;4=f-^{T;iT-;^4@GJmyk>nP3BL58gl+2Rwwiff6TFy(
+mZ&l7wT8xD79A7qdxZ!w4)9Eoxh~((sruWGy*REt7l&<Sg{gXPD){`q5E!zDoF_*GE~=e$&<Bh`)fRp%2|(tm(5;_mkFU7o$w=}wRu)_xS%PK5
+!sb%?Mrja{dN6R#2UaTyFOLiJI?|Tk)mf!F_v`sq7Fk4CK`kiTtP5?i7V0;ngWbWsw8qM$kT4U%z_nvb0_4LY@B$xcU(Yw{N3G3_4qiYiI~$+e
+>q%yjJTg5QB625m9A6m>?+cahmPG~nhGm~{UX+~40_|0^dt&Uf6xkQrCq@Nm)1WnPDMvQugL0HK3P*|Fd`PBd^4bw2RB>?K+n({o2xAk+*UZ1(
+4@t}r)Epn4t6yt~TwiKze&`m{(h;cuO}9MJn5DLj@M}<H`)MDaVWV`i!#|$9DKOnpHf9y)oQu2ka)AzX2LthWmKQVMTxOIRXe!UyDI}29%}BK{
+9uHW0qRC)aRLSwPHs@yI>qp~AU=Mz5Sz_krYsOOyy$ziB6UwV37$v~^$sXSL0BT@?Y6!SwnTofgX2=QB{ctID;gf+VQ8T0-;rGNF8tIA1F<UXm
+yGB?TdR<jsN*8mRfgb~N0*sSRDg*=7?(7ToO647!veff3q6tv2t~me=f=utzm5Eo?4C}%qrZv}tB}cJv3@_}-c!kaUr|E4g>%x+2)w;0MV9g6^
+i79O^*2cWF2Wwj>oHax8r!xK1@+@}s^z^ochbR)JF^4@<YE+4?prU>?Pvo9A#cOoA4Z9*JddhxX*gLpjPUhI_f?^T_j4Mr(xsSPU+4qYd_7hOH
+9cxhZ<^;qGTVn4Z5-R@nMU}<r@oh$uwq{Ubvw6!LMX@nz#xcHn!2DZl(-7Zyo4cSq`ofH()jL3?ZDz_EX49(HCXnB8Q2X5eYRQKt3_BD-cP3z&
+1GAXeK0Lu~)bzsD!*4h(a<b-qMy1w1Fl;F`Uy@)%XCbXdv_GXItgg_<_s1nSVuXFbDp`VD?;Jio2|7EE5*TthyE2lcf}ob$&51+qEv?r{_%wi!
+dz8+?)!BXZuw!%Owcu%{Tv=yV-Q(N#nDC>2qr-O0?mPBN_cxmjxg*B3ZPd-RBdwWZL$MMYO7ZOA%=<RQLN?HgTzNp<GBe?)^?BCAX3CZg%;udi
+R_29s=qYK`30gN}vUT<e9u2^-u`Y5-0N5?q@q_AloON^oGs65$=tS=)pK8UFN9*ajxrE)KbT`0q-dW1{;Nh$xTcpA&?-NO|_~Cs3);1cFEkb-(
+7&U%5vu){#j%9-+dY9uAV1BvNJ09=HYe)qRyUKXA8wSd$hQ%K1cz$vcGY+*w8k6_Z3e4{ld4?fgJK-z|FODPLTa7Br#EPzUY>tsEv6@VfvA%&=
+6gHOgNBI!N(2(mrX$Y<dqv<s@p5y6~)~<#Ijh4S!^AuSlb*|v|&<A=Y(kL@z<F0SZ(JPCUu7g&tS1VA*)KPj`=>S@_PDSd&b^GPSAkxPN9@!DA
+7?FbxkOYdQfDO(kaV&U_8IuDazw-uc%Z<L(3Y%oh>WipVj8XBocZ(p_D^1a_$!uDiHe8c9rS1>x0H4C5<U!kdh$XC$fbQ5N)YUkE)?s_uyytD7
+?33;>QqMr9;{E`v$Np5blZ}WA)bIq{j#_FM?cObtf%4eF^6a&#1Mq%XT}eJzu0J@3unCU)(+rc(YYi#v<8f>#&_@q8f!0vK4j!-hV^=QnP67zn
+S?kR(?@effe2wpR=brR~*~BYMFQ2T!!5x30agHs|NNWHP*(j)88R`ARVAIj^9cz$sX-qojQn7SN19dS~iA6^P2vDoz01)~~H@rhXP!&2X6TiHF
+_8(n1ERwoQ_EkMM<nOBYc9p~F<d-}!kZWO4icL5IYT%Mjf{^jBwpud|Vlgkk#fqJugrUKgvby(TW!XB`=gCO1s8~0y`7PS1b|xV_Bf*istZuAZ
++xCouHd{41(WXeTtH#&%8Sog=dX2KFhfmrrK!(|fAB@P{tp~>(+VCaD#d@6cAzZE2L-%1VY<=8TY~>r9_O>jkd##FXG-3jncZg&_jPP>zO^LL<
+*^ZJ%x2K`83#G1>#ceETjXEc!iUnFZmBS(xWwFG1)gSAD?4uro$3ZFx(Gcx#&l5*_DEo#Cvqa<#7s2;nMVeEW*MBZOwjTr`+b0K%tn<`S#Scrj
+WOyCbs@Y_3+Nn%!A2hqgJ}i7BhWOe9fOl+#==IjnrmI$WyFWeOVKx-F?T2;jR+jDhc>^1n_DKTlzQYR;W-D3Evdty0LIM3Y;rERLZ0V}f$Zlnp
+?zYspb&jqEdeL1kvM;JK0LMr*K1a9;5RY!Fv-)AK#w58Y;7!@&UMm&>m<p5TbtCH>sTe2GQkCI4xra9(?Z>S0Eq*z`;zs#MRVjAD+Uo^x`!Lws
+ZK=_Xew7MLEkgL6S6i>HFe)K%Zr$A{{w6kj*f6E%Eh{J=M<KbAo>AsD<;{}_LtOe8w$nPxchHq{TQ;%UC{(2H_UGFN3{(_e342kfa7<lUc2Ofc
+s)5eWvbFBUEQ)YpuCgv{=i{Qe_nHrtv*b?nCbCUYJ>caYiF_fRfG{een{rCPSqF6>*?%~0P^Y`5>?W8g(T~KXK(wUby0R|NWT5_?Re!E`G@yu5
+GX1-{y)FcJBbkcu=`Ef;><(OKIMM8jS81pA*dxFi8e3{K(p&wm{>hStfRi>|XIToe4@%FE$cG-=9vjgmZ`xzOGFvR<j_qnJXk0LO^SuI82#Qzo
+^6t74mRt%o@>97t`v<;;O<;P_B7=hx@!^$f#Ih<_S=4Ozd5eisAd5{F^CU%zI#$JGqaL5GXmIkc_5qH)wH?JNID#r?b&e_lv{x%HiBAIqNI&d*
+IX)YP!!WG25lwcu105VSV|Q||?)b9|GYWUCtI>-PSDHsox}Lfi^S0j9!(Cu|2*CElTQ^tj@+}e1YSr&D?qs?9JQkFno4W6CUp$dWBVOs)8Y4x5
+myIOg<lFImH@-|>BafnOF7`vxU)E&3=d8n80)26mH5ha2WO-dB?P;|+CW+Xc7+ot}1AeS+fsnp<6LNto<w&c9ECR6E%4g=iF0|dXwf&T36G3$N
+HCyAv?(6#v2QU(bNo8km|GJcdaq8udnnq)799QB<QW(V^-!cRlq9pKwbajBtOTqJVeSSInjXde+@*TrLB()X7L}EvUIPidD=s_iWvY33#H?r8a
+k5He>{L>{%CKY5X-J#FtB-pxxjqPA#>(*5dpH?=eomNy3@9JeQwi}agoS%#zIFhw(Iw+1~NqX&lA3MNkR(3h;Y_Rs8ZJoj!HalH>3++?xn6`Ti
+blz?26g$-Z^OF-rm|M~)R^*LMsvitui?0XCKN0Wxk(1S4s=#hRj~V-0&UEY~8=sayQ+ZG8du8!V0{Yfb@3l^%cCjZfnhF}Or|wOR@l(n#YS0$O
+7%ssl6(bAUmH>M3tW8f=85WU37(0Nm2Bhu-x5>j%p!7vn&NFv~uoL}Ox{i8$ROWmC?4{K@__Ls%_ng?el?s~!t;g3`$$0B!xwz70UwCbZf1)g5
+?&XXcQX$%BTOI#6CzTU3`Kf(%ZH=ujybD63TrSzCLPyp<E&9vFWW55gkh49<R-UC7dt+aMD>acV1m0PJVCm)@;V88MA@M05SbjLsSsanC6pGP=
+pug<5c<^Yq!#XL}w6*2UrV-s?UPlwLBOR=<=p?>u{UxGZqu9rLJ$Ca5+^nh~$O0}~*n30;j=uAP`7KF0&(c(}n~5T*+9Sx?zV&VN*XcFS>VJQ%
+(mv87(I_sRsKxjfrg%P%vc|AAa({N{T^2I7veTivFi85u_@MGvw541ux85N5Z5e`={D;*>7q&-t`G+PjqIScM)(7LKbl(wE@~M@D*9?jHu*0^N
+xXOKm*C#sEN~-5;v+a_An5b;TM~l@!{1~ijE{RX^*=1V$ClS%pGdiGrY3cD(^j1uhM=HDcvhzD8-SJoN>fiX<qk=>nB?)>5<JHjCSE;M$BnT;g
+bc<d*c#W%)f@KPvu5AhX`vpJVR9CAD+OeNm-2`m{&Fwl@*0-($ihH?jF0oAQdj~SJ3+knq&}5eDP&SAyz^|Nrl=au#8q!iu9pJWseDFyy;4?P|
+7P3=kojGJ%gz9T9vf;f1h0PzlP%Sm(rd5TNhVzbIvh_BC#kKQs(SiJK_vmk{wWS~EMicCFe(Gxdw64-3@(#?IT^l~Fqc&_-j;zAt@%VbuF?(9U
+qz5tq6O+?uPI|0BFzgQkz;S<`Q3@>vnQ91hSKstXA9%viPS4n1qX5ky=-2`4-uvKyVoMSyF2auRAbUP?0IQ+JQ)AKGYYWv6yg^*@HrX2y!YeL<
+B(Kl#Kabjy<k*{|;g+3PPYH5VBDkO4mz?RFR{B87X`B)`+KEm=JFV@GQ5rxW?D%CWuBbsfC$PM6uzvTlM?o_Thkf2W%-NN;7PrGQd7B8)=Xn?R
+wzhpE&ldD20=e6xif`49S$4g2;9~z!4ifZNTX4yh%?AO9cMSjBs~Q3ACT#BHP&KZQ=CWi>DFtnnd3|j$4acp$)GYZiJFQkCNpaM3uXzW90Z%yJ
+EvM38!|=!TYL&^?q^TMw?d$qV`Xc2b+;jZjO7S-W6o17uymM?7L?yO^@Cr+f2#hPv6uL6)(zM{zF(-&$PXfb;&%^u5<~f0*j0t`K_5q<6^QA|T
+jszf{1X^L8a_nsfwcX43h!$$H?XN*El=mwe16)aW8T<W5oO05`nU2?Swif6&>MhKlEdW2TC!ek2vAnVSMuHd!>h_o+n)??2NL^YD%-bm*(;er9
+Io7_}birbq^7|lUPJ3;1DZC?6EorI1Xi4z2U6l6cYa9#U#dB%vj2Xum!&<K!w9TSyV6C7gEeSg352LxrVsA+?A>8~fmr#HO?Y=<k5xIGUhBF57
+YTnasnK}rsX!kaVk$un*!Rq5OzQ!IA5gKPUZW9g*aFUrP!H)yG4#d8*efJ*DG58E^WGaH5*1W;`f`P#=lp`g44Q4hb@A`32pSd)mTL{NJ*qqE7
+osyY1)--mtTc6#^{&-X?J{jNZ_oe|~I_IrtB;siy8*yt{eL{~I1koHo$Xl{c^$(hgceT6yNLov9p0Y9*?^uLlF!x?E6;Dju&n;i$8+bE`$8d<!
+akwz!tEEZ*x=U8qy*E<ZtMKq`F8b)BwWcD;-T_VrWms0Dy9WY$mbuk#le$U~7!`}nANIH{-8+Uh(h+kDpMsA>+uC&-5i@=-;n23cao5~+FGN@Q
+$sD_=l?YY(Q|_bF61-%I9llm8J?@wh$wda7MLNy^AFZ*kwv|qhPBc!Bu|Jy~Nk7MB*VX|!WFM{osfT&Zc2fXWg$}T(9&t(xti{(T369h#`C&I2
+@MI`QamJZLDMI0-iU;8>6}aTzb(`#f=J3qp^h6@<WlK9r@UeP@DKw^@dCqq@>1lgArqn<J&bmctY#7VpBZhV);^deJ9e_5N>$4m!rrFfD@7R#7
+1z(G!lg+brfFJlcipXuY0PW`(ZrpV#n`;h_i7aO4?zFOXw`g<>?fX7|97*~b<-4zKXvedU-_0AOXoh>6)YsQzjs?(qb_3^*yINytx2*=<YJP~-
+5c{FE`6J~J-fL?HbVnq(E#V*A6Zt#0TpxD4_NbEB)knVZ=cjycoEJX%JIhXut6%Fal=Ut9P7BMmUGgn*I}$vH8_f+XmxA*jnL0~Y_WS3(_#)`#
+kNoY3vZvf1FsbA#<}B=5mTrmObIWQLN*EfK{P<Z}yn*zOqwG{{+Q?B`y6Xm&7}#O`w!YL?H|SCzPi(WEv43N|TGAdqE27m$N)BX0V2o{RSY{G>
+8V_c>D~jkoO172pd?V$|_tOnr>Vd@fz1Q4Q>?)aw{pHo-d$R^`4EPYImp#*gPCUK6iQW9Q;<&wb>v+nOI}+4}G30%I-&Q2g@dmz7c9IX`U^h(P
+d&@R`o(J@qavw=bd3rU`rKymaxD(<;NQ4729<kT2@3@@7$4;%a$J**4WMo6!TS=RokFl4)is4|<r>L=+t~}h6C3?->0mO8?L2bWb>_t9Y5i-tJ
+S#T!ms`X9&PfoXN0zJ7m5ajlE(uyyl&TRW$qH9kB8iN(b+A}OBMnH5&#~m|vFI1H+CRAc^S{k?{6YAUK&U*PMU*yPUG_5}icigq6qq;Ceyvw{X
+YAnc)T1BifZ)zslH`n3TC^TjZP0yv8w-`eN*4oYcpr25{b6bf*sp~?z>B7h9XC@t&C9xpvVUl=?QxmO)Ku8DyOO(yh!3kTu6=w!9db)3UZ&o0r
+^7vN6Ksb{CodCCXl|PwO+^mu82Q$4X2@<=v?*-_+57q=rn6z`dux-C0ZEOT2h0MKISrb)Z@yd~j8OH!FfH;bA<1%mb-D4Iey>>4$W(ZWW-q$BT
+eNyw(34Brto5R5q>wm<m#qfN-cpzI+jx~RFqJXt5p&t$q!gyOd6^X19l0{N67oWhW)5GQ}q@80RPxQqcn+7652?F!MSC|wj-!}KzuHX*tWsjZx
+m*$x0@DojcUfb%Tn%Cnja_e65X&vBp<9PY>(|R(TD{0!#72(W*+IT+g;>bT@A?NX9h2OD*67Gf7WmDY2>j`#A4bLv5tbUz4iM{X_=1xIx1`L=R
+;o&YA2MP}vAYoM4{OLD1as9{%rYjdeK_F;u4MsuR3HrT~`N^>-fn2HNJM}tg@MEXf_b)Nh>78Gy_yA?XgtRZE<vA*2%t3Yu@w}2EGMr}RECWrM
+Fe;UAutUShKOtWG9ADV{?O+#v*iS`>7N(WI+rB^^NB;HiFxJ1fisngZ4dGLEKrx%4q3shk{0H0Z@6!Q}qK89D2t*rrHkxaKR>*HfQ*w;icW};w
+(L#i;{dLaF=*dkObxbjnkir>AyAw)Gz!=9?9EU&Ov0!t~j*kuZG5c)Cj>L^`@5(_veUEb;3phvpV;^~P{Mj8vczp+<ZR{;5o6+^tO0@5_k8AKJ
+J#5o}DY|?4)nW|cuX9qZ{5rVCt?XMMKmbcYDF8rG$(gOTiie|Bx6d#K5}XAc-<}oWV@KRmHAU?o$5&aqr~C9iA3L=6KB$VEReDEifD~04bdBPt
+w4R@{=5^@qxq&v&km$;Qu4bools-1NLn;~$qonjJ`(_v7ek@ByLO+B|*)I+^6?A0~)8uXAZlUl}yqV;IIL4afZCB%L6c5z{z_B>-Nobya<%NlF
+PCfCOD}b<5l=N`TcJjf=|5aGMgE_fP=|h!B<ej0AcDwL*M|Ta+*bkDP7ct>_Ab<^g4d4o1Gkd*3&*=x>eN4k}9X&O0sop@}hJ!@oBbp@i$YX-9
+Jt-ngj>&r}IDHtPgWJ?WC$G>-2k1&Sc=8|s^TYrGjmL=s?wf><-jI941%n@Yz?w{0d;KB_%>~~Au`+_sB5>4hFu{`RVk@BBt-JMxDpU%f%d8ZC
+fFOW}kia%Skj;JU*SJ+0QmC8#GGvTtI7k*7mHu4`*_<?DoB$aUkO0_GFUNMu4z8~Ppn=}lMs#ZxA!jth0}Wd}_^{A#5K)4mE${(T2^!A>j!mq#
+Ro&vfcg75ijUw+%BAihUj;)NIZTCTgU!GoYd^b~fwALmlGhS)~yYB}=!6qRK|NLg2OD4pyKOS)P_+cE<%Djx-<Mvsk>!~*sy)`+8H%Zz)$UME(
+dzXD>_~V}C#OV>Zo0Fhxm&a_C-l>J_zR}B(az$R<6Cq%6@H20Exc7g0L2KiOZA6U&G2vtaAKA#<jP+e|$M%EY&=`z!bKe582%f~VZ`l`4C351~
+tz=_4^AjZ(dg<HR(;tsD0V9YUgipfp8z3ztx{z+|QEy)oCG+Nx>IppvWQ~KZOv%(L6xzRgB?N9xP90p`J{qp8#w@L_3VXT=>6Xd_G@PkIx^=*F
+{#EQeyzZHw6h3HqdC5Lkp5zVJmzd-5ljR<F10q|>aZq}4uHhY(UO5iymbS-C@YY@E+Wquk806x9YBrmn+Vl#gE>HR1lXEvjv!SZ`)?|L*<^gl+
+jjZUo_lgc6)re0Xehu_G=#n=;@A=)!htB6`9Pa7>k~lP=sc7KRx_<8cC|jRyp)1xG_m5^cHqk%2&>9CmOr4Fx_--J*^(3*gXSmF4pSLY~{@9GU
+_Pt=t2~}24eIp6I%a%k{B1P0mfmFq66q8`!3<#G>*wG?vEs!-U^}x5-Luy3Y_rkmaXfEJpST^3sh~uv8yJu>VQkAqD2sm(K=T)e1S(|4otiAbr
+FDIB#_H13~FB?4WEE)i%!<MrL!yw1iV~nt$ufbg&9UgeTud&zjCDSn3{1vuc<}F06zxsmT;CUID<Lnl_a|D5p>uEJwU*BD^cESZ?q8JCy8xPN`
+HonnhXJHO9{u%XUWC(Wob0^qwK(&}-+yeG2+b4V9b;-#qoP6MuW!JnStI<wRCEKhDS)C36?brIwmAO{{t!~X3^mN+S<IvJ16*&Cof^G0DCoq&A
+i7^R(pA`y!?0B}T=*=5e5z<luh1O?Bv&I5hcfOVg)%LZnRW#%c>#l4pEw3x1?xZdj%3ZBSdr*dU2a)*6o`HKY$GGHO2i1?rU0fJb&s{Ji&S$>Z
+5j?3lawm&}JhIEXqzlbJ!!qoLee`^dA3&DG?|xP*x;@&I$O$^|oSRGh-sk!&E;7A%`G}BgKt33rvYi#=XdU1gBGlE%uN>0{6p7#0=E<=ECfs8u
+WIr2bfCerZnzsu=H%=*%661-a6$}HXI7FsihBq0+=R9*2q>+G(XyDR@YXXm|JB926aRT+}GT_s*`vzu{JtIl3aNmwxS_uJl-e5uQTnRPCoF&4V
+Y>b?^kO=1(VZAFrJngAi2VD=;trOuO#I1P)&-KbQ$yw$g^<=~&&{83eaA&ppdJ;rixgLmwE*iLlRteU+_u|X-$^M%Z<3tw-`I30Zs9C@Qxz)cL
+c4AfQF!aSUOkQf4La)-)T+6fvV3;J|#To*yE+9B==sRuS;2CG##&?rQ6dJx1|NUO)APd}AFZ8{=zDBEcq4QxdY~ghuU@gLf$CFk=61bIxjV1Q`
+2JT%>jmR5%8geP)aMkC1-K_vHnvnUQH#nn_ONJfJbN$?T(&vt&OTaW<?q|0;=9weW#6`db=pkaBGdh5BI7pAcyQ}VX!@|5t@`__Rp1+FzSl`)!
+Los}cumLXFma;)TvybI#>)yppukx)7<7DC$4j|Ea2OkzV)1;;uyw{HA2Y;)3f!lRC$vU7BG~^QVc74DKKopb6nN-jPpBY#IKkl*LOY%0*3@e=K
+dyjf==8fkF>;OQ?+R0E6AmRAE_9JqlV3!hLV%K-CF>D!(zCn8u+5p7Z@w0zx<>QYpp5S%Flkp4NmqG>@n_3gn&MuRN6Q88_A|R%K7)a}iXBvn>
+wm0m4vmZLHeec?>ne-8`#&{)sY{0e@t`2aqVMUK>EvV2!O9eMIt=y}ESDjb~gW3kP)~@&d!PgpFxb7|9@x9MxAnOaGu;M^Dw-rwcj?c{DxbPW}
+TMn%A(Z<JTR|Srq$MGcxJYmeVqQB5&(Z>OIFyP2pz)bD@(&I>kQ+jQsIG_R93A6GH(RMfq;{FTB$T=&y*tx`lBq*>1;~9`XYoM;X;JX9~Wg0|H
+abL9(Om~--jw)_O3EUjjjJ`C!)@xOR5gV@$s1`&T{HcL1#KL%tKgRVB&=71j+e6m|AyWgFh9mJv86<fyGHm$0eI)bnCRD4RKdp?}tb}YJ9RPPI
+K%%>nw{?eGlLE<@W!~6<NAo_-=u6-*4M+F^+!oNZbJI)j83(Y}MuPYaqcx4ESgnjhr?SIsu(tH=F5s*6(Lhn=$8Z2Zd3ap_vEpQ1U_AmN(sI<Y
+4BV7^&kZOb8tbg%43>*dY(`FOnomwp_H#oA$SaI*C2#>p+W<6;Gb(J)dDNLt5wdn`1Nsp{$eW+`&~vWGfjuc*fe&}z9^cztw!OS4PuwHr3%cTZ
+aO<6sv_JZeZzU0layrS66_3{G{RQ4HTDg9;?cc$-jSo8BnE_6MozjititERJHva-lm>u99=t95*t2GXvX?M;@@=&}es~p@plfZxT#8cK+d>}p(
+UgdUK@v1!qEQagdS(o;dgYC`|KkbW$6VK{OdCCm)boe#>3hd>xjIvmOWj^)9Gy}K-sFZ@5X-1jx^|S&lWE^OskmLQ5Y%?-2DSY0G=r$m(D8i}-
+_8T}Q;A_k2Jh!1)p1-8<oYzkP$LT<;Vd=@e6`wOJ@+w(BWJlA%K!VH2br=sxK<81ZYXr9sXMV;0CE58*4y}@w3Sxy+Tf?ffvW<EYa2-XP(=&m&
+HlU?3Z0AmX8;v6fJj^~HYM5L1PNz;F3sFR%HUQ&bzmYR}Dzolw&Ape6yP;j``(sqPAMtKO@ns|Mlnoy#;Cw`G1-cO5>xzvyj#Qv!-fVCj6~zH%
+qQ_lHys_WlC^)j|18Ic0RjK0YWl=T|y@sKkJ7$EhjkX-nXITOaM&6s~5Z*f)c$LRaLAMsBwUKO|<YOY^Z$O;Z&l|pIK!4K3PEtX$`tG6`%OxuR
+GJ4B%%vgVA{nq)7B&8dlYnNE0*xdQ#(l97!`bOcT=8AMK0+cdtMf6jx;T@_-&CL&~tOW$@$0Z&D*P*g}Py?fr3Qj4-RSh+8{bzj7DtmPAf<fj~
+SbI4+-np)3;_;Q*0lvh`fNCy|W*Mn-lIeHkwhM`XgJ({i)e0+^1y7e&;hfQ2LitGS^@pTk6}o*#=`k}j5-n)Ez#*~cOP{721}5391xwbr?oqt|
+goO1l@_}5rZ@)CJe>_@DESZ(h&+~3Q{{nlKk$rWP+*1$Se&5xWSNkPS2Iaho>}R)LKdoPOP40c^e8uiV0*EWqqi_9czr=hGwhU_7t?Q@t3o4q7
+ss``o#lz;s!&>3Rj@R$?G~wz5uIEdMD}ZCU?z1(Ds7nG9a+&R{mS|Hkhz2^%FuN(^qXGOu*r$_0nqt@*8BK0Ax`*J48t^5~&TEPqZ-a`(+K(HI
+swo$+DLJT7b=qF0Mn)K6B#PB(27YhkS}V)5Da`NvlS=YhaEj_|<bn*Fq%sF7!43vTU_BJR8M>&>zS61lk1BblZT=9T`zf4ZJh&zZ6VnOB!)YYK
+IByF2Z)By9BX7`$C69f2-N0`LS=z&x!SkT2l)7jL03W~xinVWK;?BdT_%b56U33{H0G&a|G{pu2$WI9eg~ghDXOf9t5e*rPmq(R)?NV3*dT5R~
+Y>G~7lMz)6(9Ez(dZ|i4qttiaE7*ue&Z8-FA2bD?Y7J~ED}wG#5q97_Q$0u?$p+Mwvfr8!^36@~6+t&n8OtzgpcT#BjDTH?MklC;-M<cds(6<t
+{66bzeAh_I<j*Q<r~xVJu>Piyq(<_c5;~ewO==+3>g%3h?HWnDG><x_RbjG?O!`oE>~SF9ck&e5Off9W5!jdH@@E98>^=9gnM|7YmlNJ`u&a3$
+E??`L_UVNM&#_3&%S@oYrfqldd#KYy;@o85InJh%AdqN;2KP)Q94}=>lJTtRS;ZWB%24EuoMBQgxHm=Uy+jnGM$DOu!eo`o;OOSv!yRUIuy(or
+c%9rK3i76N8)&8WJWS^JDX$dj94M%+xiErwEnKJQ$>z+)rf|LnvaKq1yuZ1%wavUwO<EiD=%Fifiwdvt=h@TdaggkYY~|&iAcl)Kux4gj;f{yd
+)x8!r=0z<@v$SX+>pzUv|6&_-mjAr+R%bJL#xt-C@wvx_(ie(FYz9xuC|t$-&cs08a-K3+F*X9=8$h7L)XlF|t9qv}%4RIG2I`pb?z65vX|R)^
+f}4VTH;W83iuQnW%RB%TQBE032K6?ZJX^GUq6nGirHV{(_;eOKUu@rW>g#EJHXU%2*M<5wTouv0&=7|R#__R9`+Cy1)FH8hVd_rE6PA8)G%GfX
+sF$9R%*fhggr>zGl09-utrlK<Axq#4^9)wBbu#GGgwrcTz6EKf!{-N-i6v|xPu|8<oj+;;QNYWGSI1@)(r{Q>!KSBL1gpwY-OLWD5qkXa40RX~
+*||R1$-GH5=?JPNgxlkH@ArBnE#|Q%%vGZnM)&GqHMDJsAdTJXTzVuoiwNr?kP&E7X4j0d=GKn=v>@8k#w%@KtRGR2Z9=czwaA^b1|7SobTPX2
+j6#knHQkH0)pVBJlNsYRH8}kfoV<MODMs6Q9mV#dTdWhPiA2QWf(Gq@Y8<3L{J?{0^z3Q#C#_1&s29?lHP={kUKV%ORMy7zSvs;E%#vQldG0{1
+pfucyeC@T2Gx4_Yu03#Guxo7t?)X_)tyCea>&TK{;V^j3h!!OYTS>q3M<ybxuOEW|K`&Vay~DB=;e}m<h2)%oG7OQ7)_<1PcNvlEvzfhw&b8IA
+dm*=>`2+SHn<Z^;vW#-8x;EfvYu|H|n+fV$y@5VwxvXVxAO~BaktE!k6@L}iNTY@wkQu~Pljl61ww0d65ZcVvl1<60MXM*g-Ex-wfqU%*%M@cH
++zhk_(o8!`>ST)11`rKvg`r-7qmyVh*G|)}Nt@e{8sFGho%53UBMsHF#!4QaJhhPw2d}NpQM}0M)Y+iFwv<n+r%zvvGOe7nTq@Io8`Hov%x#UU
+k0Ux3dPIl?RJIi@@AVh5t-!Ly^lXT@_Ni0vxR|MPf6Wj0<>UL>(QBIX1~2XFucZ6A4I{r&@+by~CB4@qf^Yt8H`W$>?W4g;i%<S;d5X)DdSy;$
+nykg1ZIefiVOq_-=|ZZ`{<G&bzdY6LY_M$HURg!~H9!ZUz))p#_AN4EMzu1S%1|4nnQAj;#Zg<_YzL9XwmF&Y&wOT(qwTLxHLYvg+vaLSnB`;p
+N0^<pz{|ixNW#Cow_QK`m}xUFrR!~@T)n<%7-!g%rHwrsMrAvT@bl6x(_yh3Bk4=-t<t2P58rEP$R?d3J%4o2+Uy%6%<}Ts8{V-cz3nIuQ?%o4
+QOcI4d<EW<!+>Ke5G|fdCIR^5BjSk-6lD1Q9$dCkHVNk5eA=w)Tf=9_<qvw9j#oQX)a=+v17P15elB~_mZQ1cI_99C=iYQ#I<Z4y3!i#xJ{8ot
+j83vshmgu0WcyH<;c=+s&5;ekC^|d{I0dabY3)9h^?QNqB5iZ|#E8^UKp%BZ+JjFCxE+~{V0tEcg7O?7!-LQ9_&g2VW)N;c<O>8f8ONkoyFP|b
+QtwsgJ)HamU&ch~HOdd~cg~sRmLq5Z%2L3}y;sbjX>g<k7^7rtnP{IY64C(%9$_5GQ70|dU8xQnHFT3Q5ALi+jTk11BRXxUQ!#;nIPl1x92w~J
+leBF^T^Iz3Y+r&1DMuFETTV9w*g-E|E^J>1bn-}*8mDk|&;*%T<}k<6I-KofA5!}xhqFq{^m}gx+=($j-cssIl=Xl)+^c4wAIz~ihH!12i~&HD
+^nU;@z?UK+-ykPpELaQ%ap;hTnE_`ck7G}-z%M&E8UeDQzBD<Bp0X#Q(r0~*@A}x7phhaSkT#zrFx~)^o6e+rFg?QsEtgVt8k}h&vCO0na-#@j
+ShvG${@SP^I4LAEH|x4|B!yWVe8fnyh8{0g&k)CXnm6iSJPxKLgEuS3bLAel8pPvg^};2rO^umx(mU0|bi&f9{+J2`96T?xt2m>2LERD&jnv3N
+BfP;JJ2>B?&X{nU9(a6+>V=|7r{GJfi)EdPX!qj$R!e8n)j{(EwI_)FF=biq{_;(OR)7~a3x!LA(KG+*d|Cj~Vmw%oRvmm&#1!1@Aj*2m%)gz<
+^Z2TPZdq_f>|Hfw)2rX}#(TMK?R#&34PIZo%Y9RiH1t%5c10C2p=h6*wa<M(Ohq>8klsP3KUygBdm{-fAFdLHExlM79l)!Sf(UYeKY9F&!_9}z
+eRe!QuAWaZ&>i`pw`s-FK?k6A3V?y`9R-rsD_o*f%pN>Vs?-60W!x}_ol!o<Bk3^}<q;^ooBIY}FfJ|^u_t*)5rM}U^<c`8=b44ye_C5n<CrTt
+m=$6f=C6(72ROrnkygFI@5*}-oL31SN4lA-8wv!W*FOz8M=ekbwa5Ca)tE-(Fd-*IX&fAJZ5D%ztYFOA3uZ!e=(+_8kge2uuz>6tvnMmeTm>@M
+?8xGf_6lRdD&!t}$<*>HSpri;xFc>Ml@W;mWGPw)uy`CJ##uJ=<{5M>jK_}^%X>4DUJ`37jbkqkBr(c<MbTb8`U34A(VW{x#CQ-T!wT30b2FwR
+Kp%_*&)`-@c{wty?<M2GpqHK@D`m^yx%-AvMt)#3#ITA$S@p?qH5#3VnZfZR+>xG0AV;!9$DUj6hf9#ZtVh;R=IzNeAc>!>0N>ln;27(BuRnBs
+A`~$Vryj_U`6&Wk?nQTgi`ncr%IL`(tS=tk<<>2YteNK?omjFrg4g4KE!UzIgUe=xXwz+cw%k?n!5nu+2%lTr>buU`H4R8@7{0igULfU;kKTuF
+9ov30y(qlC&E2Rz%o|yb5zVnD)o?x0bWbqcu6vu0a7p{IJz-sz;`sW8rh^Zoel13h>WXt)o;hl{BczRiV`J1aj{^Epsjv+U<XAbsfrX7UGNy#z
+V4cRjpHa!^Fiw$u2wCfPHV&5SwiK9NSY`asz>=`4{!tHWo6-3i79K^WI~#}dM@6lYXEVJxs=;<ZXxQCy2hWc(2Heusvw5$r_1dR?(N51*OmW0u
+Zc$h6@ydE*#olG>MR}Trv%Y5Yoa&jBeHIpO<{}z!wKC6Zlfk|E8V2auznu^4*sW51@2vOw-t(JdKIBVY-Ppfov9ru*n<3s&!QXexyjB9^`pl5X
+zB^33N{gKJdCQ0XZGWJ_)XYy`%um7GKV}}EpIiP~rh4;Y`SESR;2pkpe)5ckL>bDILyt``qsgL&tP9yE*wj3?(PQoOU}AY?+0uP#+1fleFT;3f
++h{#>l0Q%1o^Qj4!O`b7`y+p63AL+z@(c@))t%Tr-Uk0Ro5OBBGh9Rm-d@MHQRoUA!mQX{8<H5a=azjj-H@ZtC;M2!HsT^_uc$WkYVKuMXNhRp
+czpcZ_f9!krAI5<sIeiLpDskuBl6o9OY4mTeuQj%uQQvin{{JJkmYk^57e?<LyNRy???L&y~p0OMgERby2EzXelHPTo*{E}IPpx(c8ckmp?g_O
+L36XlX;)c;rCVm!kT>-{Sr9Hr6O3R32bkiupt@476SU3l@D}BiH_AzB^FCTK3&+?%8A|gR$p~#5zk=LQzd`39Abtw`X#|D#;$-4jevMw}dyhXp
+IVgP;RM*R}9FJeF&-mV_NIihT;A>#l1Gl0YY{OC5P3V-oT(4BCb5+TVZ6QP?RqOlX-0&KSKAwTv08r#|7=>b{c)4DwAGisDtp;MXJ0{t^==TQC
+BJt5<Mntyafr$Zj<nK^Uh=D&q0=euo7QQH-)Q5C^`fDJQoOz%nzqcEuD+n%^4|%97L9nax+D3F9G!QDBf^*X|Pu}qINH&)Zc<((xf$+=q8Mo5#
+{8c0~^q#N+4-CfNyeIE2Xvf5;_p$GVBi{x;MXT?a=A9M<*o!1Ga2r5c8ObRn*|ryOO-k%7-jJ@eptpzDFH@#3)O!PfqW#w8BNi}pIzu!}qwj@l
+d!a;p_cBeI9G<Fs12G|8dX1yTLB03NYR<lU8$dh&3XK%#=B|b~2kCcO&8L&aV_J%;qb4THmsRB@(Eo~!PS*JMVSe{oeas|gE%V~Y>ns^)U^Knh
+yzE?2u&DD0nz_T~<bIPQKd#+b-`>rno<U}fx%yxK-~SKH1ePT
+"""
+
+# Source: mascot.head.base.load
+HEAD_NAME = "Head"
+SUBDIVISION_LEVELS = 2
+
+# The CC0 source cage is stored as zlib-compressed JSON inside a base85 string
+# so the generated bundle stays a single pasteable Blender script. Decoding here
+# rebuilds the same 3,242-vertex quad cage without needing an external asset
+# library or file path. Shaping runs before mesh creation so Subdivision
+# Surface smooths the edited cage directly.
+def decode_head_cage():
+    encoded = "".join(HEAD_MESH_B85.split()).encode("ascii")
+    payload = zlib.decompress(base64.b85decode(encoded)).decode("utf-8")
+    data = json.loads(payload)
+    return data["v"], data["f"]
+
+# Head object origin sits at the world origin, matching the normalized bounds
+# of the embedded cage (bust bottom z=0, crown z=0.742). A render-level and
+# viewport-level Subdivision Surface modifier smooths the base loops; the cage
+# itself stays compact and editable. Material assignment happens here so all
+# callers get a render-ready Head.
+def build_head(collection, root, skin_material):
+    vertices, faces = decode_head_cage()
+    shaped = feminize_vertices(vertices)
+
+    mesh = bpy.data.meshes.new(DATA_PREFIX + "HeadMesh")
+    mesh.from_pydata(shaped, [], faces)
+    mesh.materials.append(skin_material)
+    for polygon in mesh.polygons:
+        polygon.use_smooth = True
+    mesh.update()
+
+    head = bpy.data.objects.new(HEAD_NAME, mesh)
+    collection.objects.link(head)
+    head.parent = root
+    subdivision = head.modifiers.new("Subdivision", "SUBSURF")
+    subdivision.levels = SUBDIVISION_LEVELS
+    subdivision.render_levels = SUBDIVISION_LEVELS
+    return head
+
+# Source: mascot.head.eyes.eyes
+# Eye landmarks are measured from the normalized base head cage; facial
+# coordinates use final portrait units. Eyeballs sit inside the modeled lids,
+# slightly smaller than the socket so the eyelids overlap the sclera edge.
+EYE_X = 0.0645
+EYE_Y = -0.15954
+EYE_Z = 0.51459
+EYE_RADIUS = 0.024
+IRIS_RADIUS = 0.0132
+IRIS_RINGS = 6
+IRIS_SEGMENTS = 32
+IRIS_STANDOFF = 0.0008
+GLINT_OFFSET = (-0.0045, 0.0, 0.0050)
+GLINT_CENTER_Y = -0.1862
+GLINT_RADII = (0.0024, 0.0012, 0.0030)
+
+SPHERE_SEGMENTS = 32
+SPHERE_RINGS = 20
+GLINT_SEGMENTS = 16
+GLINT_RINGS = 10
+
+# Builds a UV sphere with radii in X/Y/Z. Eyes use equal radii for round
+# eyeballs; glints use a flattened ellipsoid. Generating topology directly keeps
+# the script independent of bpy.ops and gives a clean, predictable vertex order.
+def _sphere_mesh(name, radii, segments, rings):
+    vertices = [(0.0, 0.0, radii[2])]
     for ring in range(1, rings):
         theta = pi * ring / rings
-        ring_scale = sin(theta)
-        ring_z = rz * cos(theta)
         for segment in range(segments):
             phi = 2.0 * pi * segment / segments
             vertices.append(
                 (
-                    cx + rx * ring_scale * cos(phi),
-                    cy + ry * ring_scale * sin(phi),
-                    cz + ring_z,
+                    radii[0] * sin(theta) * cos(phi),
+                    radii[1] * sin(theta) * sin(phi),
+                    radii[2] * cos(theta),
                 )
             )
-    bottom_pole = len(vertices)
-    vertices.append((cx, cy, cz - rz))
+    vertices.append((0.0, 0.0, -radii[2]))
+    bottom_pole = len(vertices) - 1
 
-    def ring_index(ring, segment):
-        return base_index + 1 + (ring - 1) * segments + segment % segments
+    def index(ring, segment):
+        return 1 + (ring - 1) * segments + segment % segments
 
-    # Winding stays fixed around the +Z pole, the quad bands, and the -Z pole
-    # so all normals point outward. Flipping any one band would make that ring
-    # shade dark and catch highlights on the wrong side.
+    faces = []
     for segment in range(segments):
-        faces.append(
-            (base_index, ring_index(1, segment), ring_index(1, segment + 1))
-        )
-        material_slots.append(material_slot)
-
+        faces.append((0, index(1, segment), index(1, segment + 1)))
     for ring in range(1, rings - 1):
         for segment in range(segments):
             faces.append(
                 (
-                    ring_index(ring, segment),
-                    ring_index(ring + 1, segment),
-                    ring_index(ring + 1, segment + 1),
-                    ring_index(ring, segment + 1),
+                    index(ring, segment),
+                    index(ring + 1, segment),
+                    index(ring + 1, segment + 1),
+                    index(ring, segment + 1),
                 )
             )
-            material_slots.append(material_slot)
-
     for segment in range(segments):
         faces.append(
-            (
-                ring_index(rings - 1, segment),
-                bottom_pole,
-                ring_index(rings - 1, segment + 1),
-            )
+            (index(rings - 1, segment), bottom_pole, index(rings - 1, segment + 1))
         )
-        material_slots.append(material_slot)
 
-# Standalone ellipsoid builder. Geometry is centered on the object origin and
-# placed with obj.location instead of baked world coordinates, so the object
-# origin sits at the natural pivot of each rounded part (ear, foot, ball) when
-# someone poses it later. Callers set parenting after creation.
-def make_ellipsoid_object(
-    collection,
-    name,
-    center,
-    radii,
-    material,
-    segments=32,
-    rings=20,
-):
-    vertices = []
-    faces = []
-    material_slots = []
-    append_uv_ellipsoid(
-        vertices, faces, material_slots, (0.0, 0.0, 0.0), radii, segments, rings, 0
-    )
-
-    mesh = bpy.data.meshes.new(DATA_PREFIX + name)
+    mesh = bpy.data.meshes.new(DATA_PREFIX + name + "Mesh")
     mesh.from_pydata(vertices, [], faces)
-    mesh.materials.append(material)
     for polygon in mesh.polygons:
         polygon.use_smooth = True
     mesh.update()
+    return mesh
 
-    obj = bpy.data.objects.new(name, mesh)
-    collection.objects.link(obj)
-    obj.location = center
-    return obj
+# The iris is a curved cap over the front of the sclera, not a flat disc. Each
+# ring is placed on a sphere slightly larger than the eyeball, with
+# IRIS_STANDOFF lifting it forward of the white so there is no z-fighting and
+# the blue gradient follows the eye curvature. Local origin sits at the cap
+# apex; Generated X/Z normalized over the mesh then drives the radial ramp.
+def _iris_cap_mesh(name, material):
+    def surface_y(radius):
+        return EYE_Y - sqrt(max(1e-9, EYE_RADIUS * EYE_RADIUS - radius * radius)) - IRIS_STANDOFF
 
-# Source: mascot.shared.geometry.tube
-TUBE_RESOLUTION = 20
-TUBE_BEVEL_RESOLUTION = 4
-
-# Bezier curves with circular bevels are the cleanest way to build soft limbs
-# and the antenna stem without sculpting. Conversion uses new_from_object so it
-# bakes the evaluated tube exactly like Object > Convert > Mesh without relying
-# on active selection or the 3D View context. The temporary curve is removed,
-# leaving a normal mesh object with its origin at the world origin so callers
-# can parent it with a shared inverse matrix.
-def bake_bezier_tube(
-    collection,
-    name,
-    points,
-    bevel_depth,
-    material,
-    resolution=TUBE_RESOLUTION,
-    bevel_resolution=TUBE_BEVEL_RESOLUTION,
-):
-    curve = bpy.data.curves.new(DATA_PREFIX + "TubeCurveTmp", "CURVE")
-    curve.dimensions = "3D"
-    curve.resolution_u = resolution
-    curve.bevel_depth = bevel_depth
-    curve.bevel_resolution = bevel_resolution
-    curve.use_fill_caps = True
-
-    spline = curve.splines.new("BEZIER")
-    spline.bezier_points.add(len(points) - 1)
-    for bezier_point, (x, y, z, radius_factor) in zip(spline.bezier_points, points):
-        bezier_point.co = (x, y, z)
-        bezier_point.radius = radius_factor
-        # AUTO handles give rounded bends through a handful of control points;
-        # hand-maintained vectors would need retuning for every pose tweak.
-        bezier_point.handle_left_type = "AUTO"
-        bezier_point.handle_right_type = "AUTO"
-
-    curve_obj = bpy.data.objects.new(DATA_PREFIX + "TubeCurveTmp", curve)
-    collection.objects.link(curve_obj)
-
-    bpy.context.view_layer.update()
-    depsgraph = bpy.context.evaluated_depsgraph_get()
-    depsgraph.update()
-    evaluated = curve_obj.evaluated_get(depsgraph)
-    mesh = bpy.data.meshes.new_from_object(evaluated, depsgraph=depsgraph)
-    mesh.name = DATA_PREFIX + name
-
-    bpy.data.objects.remove(curve_obj, do_unlink=True)
-    bpy.data.curves.remove(curve)
-
-    mesh.materials.clear()
-    mesh.materials.append(material)
-    for polygon in mesh.polygons:
-        polygon.use_smooth = True
-    mesh.update()
-
-    obj = bpy.data.objects.new(name, mesh)
-    collection.objects.link(obj)
-    return obj
-
-# Source: mascot.body.arms.arms
-# Arms are baked Bezier tubes rather than skinned cylinders because the sketch
-# shows one soft bend from shoulder to hand with no elbow crease. Each tube ends
-# inside a round hand ellipsoid, which hides the flat fill cap and keeps the
-# mitten-like silhouette. The right side is authored in +X; the left mirrors X
-# while keeping Y and Z so both hands fall forward equally. All four objects
-# parent to PetRoot, whose identity origin matches the tube mesh space.
-def build_arms(collection, root, white_material):
-    arms = []
-    for name, hand_name, side in zip(
-        ARM_NAMES, HAND_NAMES, (-1.0, 1.0)
-    ):
-        points = tuple(
-            (side * x, y, z, radius_factor)
-            for x, y, z, radius_factor in ARM_POINTS_RIGHT
-        )
-        arm = bake_bezier_tube(
-            collection,
-            name,
-            points,
-            ARM_BASE_RADIUS,
-            white_material,
-        )
-        arm.parent = root
-        arms.append(arm)
-
-        hand = make_ellipsoid_object(
-            collection,
-            hand_name,
-            (side * HAND_CENTER_RIGHT[0], HAND_CENTER_RIGHT[1], HAND_CENTER_RIGHT[2]),
-            HAND_RADII,
-            white_material,
-            segments=HAND_SEGMENTS,
-            rings=HAND_RINGS,
-        )
-        hand.parent = root
-        arms.append(hand)
-    return arms
-
-# Source: mascot.body.legs.legs
-# Legs are deliberately just two squashed ellipsoids under the torso. Anything
-# more articulated would fight the simple sketch silhouette, where the feet
-# read as short rounded stubs poking out from the body. Viewer-left is -X so
-# Leg_L sits under the same side as Ear_L and Arm_L.
-def build_legs(collection, root, white_material):
-    legs = []
-    for name, side in zip(LEG_NAMES, (-1.0, 1.0)):
-        leg = make_ellipsoid_object(
-            collection,
-            name,
-            (side * LEG_CENTER_X, LEG_CENTER_Y, LEG_CENTER_Z),
-            LEG_RADII,
-            white_material,
-            segments=LEG_SEGMENTS,
-            rings=LEG_RINGS,
-        )
-        leg.parent = root
-        legs.append(leg)
-    return legs
-
-# Source: mascot.body.torso.torso
-# A single ellipsoid makes the egg-shaped torso. Its top half is deliberately
-# buried inside the head overlap, and its bottom overlaps the feet, so the
-# three masses read as one continuous soft character instead of separate
-# floating balls. Object origin stays at the torso center for easy posing.
-def build_torso(collection, root, white_material):
-    torso = make_ellipsoid_object(
-        collection,
-        TORSO_NAME,
-        TORSO_CENTER,
-        TORSO_RADII,
-        white_material,
-        segments=TORSO_SEGMENTS,
-        rings=TORSO_RINGS,
-    )
-    torso.parent = root
-    return torso
-
-# Source: mascot.head.layout.proportions
-# The mascot's silhouette is mostly head: a wide flattened ellipsoid that rests
-# directly on the torso with no neck. The camera-facing surface is the -Y pole,
-# and the helper below lets face placement stay glued to this ellipsoid when
-# head radii are retuned. Rings and segments are generous because the head
-# outline is the largest smooth curve in the icon.
-HEAD_NAME = "Head"
-HEAD_CENTER = (0.0, 0.0, 1.57)
-HEAD_RADII = (0.72, 0.56, 0.52)
-HEAD_SEGMENTS = 48
-HEAD_RINGS = 28
-
-# Solve the front half of the head ellipsoid for Y at a given X and Z. Face
-# parts sit on or slightly inside this surface instead of using guessed Y
-# offsets, so changing HEAD_RADII keeps eyes and mouth attached. Clamping the
-# radicand keeps points just outside the silhouette from producing a math
-# domain error while tuning; those points return the center plane.
-def head_surface_y(x, z):
-    normalized_x = x / HEAD_RADII[0]
-    normalized_z = (z - HEAD_CENTER[2]) / HEAD_RADII[2]
-    radicand = max(0.0, 1.0 - normalized_x * normalized_x - normalized_z * normalized_z)
-    return HEAD_CENTER[1] - HEAD_RADII[1] * sqrt(radicand)
-
-# Source: mascot.head.face.layout.dimensions
-# Eyes sit on the front (-Y) of the head as slightly flattened orange-red
-# ellipsoids. X and Z radii are equal so they project as circles from the front,
-# while Y is thinner so they hug the curved head as glossy domes instead of
-# looking like marbles stuck on. EYE_EMBED moves the center a little inside the
-# solved head surface, leaving the front pole proud and hiding the back half.
-EYE_OFFSET_X = 0.255
-EYE_OFFSET_Z = 0.065
-EYE_CENTER_Z = HEAD_CENTER[2] + EYE_OFFSET_Z
-EYE_RADIUS = 0.105
-EYE_DEPTH_RADIUS = 0.075
-EYE_EMBED = 0.008
-EYE_SEGMENTS = 32
-EYE_RINGS = 18
-EYE_CENTER_Y = head_surface_y(EYE_OFFSET_X, EYE_CENTER_Z) + EYE_EMBED
-
-# Mouth is a curved strip on the same front face plane. Its center Y comes from
-# the solved head surface minus a small gap; corners recede toward the head by
-# MOUTH_EDGE_RECESSION because a sphere's front face curves away at larger X.
-# Without that recession the corners would float visibly in front of the head
-# in a 3/4 camera view, especially when smile widens them.
-MOUTH_CENTER_Z = HEAD_CENTER[2] - 0.120
-MOUTH_SURFACE_GAP = 0.010
-MOUTH_Y = head_surface_y(0.0, MOUTH_CENTER_Z) - MOUTH_SURFACE_GAP
-MOUTH_EDGE_RECESSION = 0.020
-MOUTH_HALF_WIDTH = 0.180
-MOUTH_HALF_HEIGHT = 0.024
-MOUTH_BASE_LIFT = 0.030
-MOUTH_TAPER_POWER = 0.60
-MOUTH_SEGMENTS = 18
-
-# Slot order is part of the Face mesh contract: build_face appends materials in
-# this same order and every appended face records its slot alongside indices.
-EYE_MATERIAL_SLOT = 0
-MOUTH_MATERIAL_SLOT = 1
-
-# Source: mascot.head.face.keys.eyes.flatten
-# Blink and Squint are both per-eye vertical squashes, so the coordinate math
-# lives here once. Each eye flattens around its own X center and the shared
-# EYE_CENTER_Z, never the mesh origin: both eyes live in one Face mesh, and a
-# single global X center would drag them toward each other while narrowing.
-# Y stays untouched so the glossy domes keep projecting off the head.
-def build_eye_flatten_coords(basis_coords, eye_ranges, x_gain, z_scale):
-    coords = {}
-    for start, end, eye_x in eye_ranges:
-        for index in range(start, end):
-            x, y, z = basis_coords[index]
-            coords[index] = Vector(
+    apex_y = surface_y(0.0)
+    vertices = [(0.0, 0.0, 0.0)]
+    for ring in range(1, IRIS_RINGS + 1):
+        radius = IRIS_RADIUS * ring / IRIS_RINGS
+        for segment in range(IRIS_SEGMENTS):
+            angle = 2.0 * pi * segment / IRIS_SEGMENTS
+            vertices.append(
                 (
-                    eye_x + (x - eye_x) * x_gain,
-                    y,
-                    EYE_CENTER_Z + (z - EYE_CENTER_Z) * z_scale,
+                    radius * cos(angle),
+                    surface_y(radius) - apex_y,
+                    radius * sin(angle),
                 )
             )
-    return coords
 
-# Source: mascot.head.face.layout.key_amounts
-# Keeping key strengths here lets expressions be retuned without touching mesh
-# topology. On this vertical -Y face, Blink and Squint squash eye Z around each
-# eye's own center; a little X gain widens the squash into a closed-lid line.
-BLINK_Z_SCALE = 0.10
-BLINK_X_GAIN = 1.02
-SQUINT_Z_SCALE = 0.50
-SQUINT_X_GAIN = 1.02
+    def index(ring, segment):
+        return 1 + (ring - 1) * IRIS_SEGMENTS + segment % IRIS_SEGMENTS
 
-# MouthOpen drops the lower lip in Z and lifts the upper lip slightly. The
-# larger lower bias makes the jaw travel farther, which reads as an opening
-# mouth rather than a vertically scaled copy of the closed smile; corners stay
-# pinned through their shared tip vertices.
-MOUTH_OPEN_DROP = 0.105
-MOUTH_OPEN_LIFT = 0.020
-MOUTH_OPEN_FALLOFF = 0.55
-MOUTH_OPEN_LOWER_BIAS = 1.15
-MOUTH_OPEN_UPPER_BIAS = 1.4
-
-# Smile lifts and widens only the corners with a u^2 weight, leaving the center
-# planted. The neutral mouth already curves up softly, so a modest lift turns
-# it into a clear grin that stays additive with MouthOpen.
-SMILE_CORNER_LIFT = 0.042
-SMILE_CORNER_WIDEN = 0.018
-
-# Source: mascot.head.face.keys.eyes.blink
-# Blink compresses each orange dome almost flat vertically, leaving a thin
-# horizontal line at full value. Blink and Squint share the flatten helper but
-# keep separate amounts; the constants live in face layout so this module has
-# no reason to know about Squint.
-def build_blink_coords(basis_coords, eye_ranges):
-    return build_eye_flatten_coords(
-        basis_coords, eye_ranges, BLINK_X_GAIN, BLINK_Z_SCALE
-    )
-
-# Source: mascot.head.face.keys.eyes.squint
-# Squint uses the same per-eye squash with much less compression than Blink so
-# the eyes read as narrowed rather than closed. Keeping it independent means
-# the two keys can blend, which is why it calls the shared flatten helper
-# instead of reusing Blink's coordinates.
-def build_squint_coords(basis_coords, eye_ranges):
-    return build_eye_flatten_coords(
-        basis_coords, eye_ranges, SQUINT_X_GAIN, SQUINT_Z_SCALE
-    )
-
-# Source: mascot.head.face.keys.mouth.open
-# The corner falloff reaches zero at |u| = 1, pinning both mouth corners so the
-# lips stretch into an opening instead of floating off the head. Upper-row lift
-# and lower-row drop use different powers of v so the middle row follows the
-# jaw more than the lip, giving a rounded opening instead of a vertically
-# scaled copy of the closed smile. X and Y stay put, so the mouth remains in
-# its curved face plane while opening.
-def build_mouth_open_coords(basis_coords, mouth_entries):
-    coords = {}
-    for index, u, v in mouth_entries:
-        base = basis_coords[index]
-        profile = max(0.0, 1.0 - u * u) ** MOUTH_OPEN_FALLOFF
-        lower_drop = MOUTH_OPEN_DROP * (v ** MOUTH_OPEN_LOWER_BIAS) * profile
-        upper_lift = MOUTH_OPEN_LIFT * ((1.0 - v) ** MOUTH_OPEN_UPPER_BIAS) * profile
-        coords[index] = Vector((base.x, base.y, base.z + upper_lift - lower_drop))
-    return coords
-
-# Source: mascot.head.face.keys.mouth.smile
-# Smile lifts and widens only the corners with a u^2 weight, leaving the center
-# planted. That keeps it additive with MouthOpen: pushing both keys together
-# produces a grin without the middle of the mouth sliding around. Both lips at
-# a column share the same u, so the strip keeps its thickness while curving.
-def build_smile_coords(basis_coords, mouth_entries):
-    coords = {}
-    for index, u, _v in mouth_entries:
-        base = basis_coords[index]
-        corner_weight = u * u
-        side = 1.0 if u >= 0.0 else -1.0
-        coords[index] = Vector(
-            (
-                base.x + side * SMILE_CORNER_WIDEN * corner_weight,
-                base.y,
-                base.z + SMILE_CORNER_LIFT * corner_weight,
-            )
-        )
-    return coords
-
-# Source: mascot.head.face.keys.shared.key_writer
-# from_mix=False builds every key from Basis rather than the current mix.
-# Without it, adding Squint after Smile would bake Smile's delta into Squint and
-# both keys would double-apply whenever an animator drove them together.
-# Sliders are clamped to 0..1 because every expression was authored to peak at
-# its Basis-to-target deformation; overshoot is not tested.
-def add_shape_key(face_obj, name, source_coords, modifications):
-    key = face_obj.shape_key_add(name=name, from_mix=False)
-    key.value = 0.0
-    key.slider_min = 0.0
-    key.slider_max = 1.0
-    for index, base_co in enumerate(source_coords):
-        key.data[index].co = modifications.get(index, base_co)
-    return key
-
-# Source: mascot.head.face.mouth.strip
-# u runs -1 to 1 left to right; v runs 0 at the upper lip to 1 at the lower lip.
-# Thickness tapers to zero at both corners so each corner is one shared tip
-# vertex rather than a split seam. MouthOpen and Smile both pull those corners,
-# so a shared vertex keeps the outline closed under deformation. Corners also
-# recede in Y toward the curved head using MOUTH_EDGE_RECESSION, which keeps a
-# widened smile hugging the face instead of floating in front of it.
-def mouth_point(u, v):
-    taper = max(0.0, 1.0 - u * u) ** MOUTH_TAPER_POWER
-    half_thickness = MOUTH_HALF_HEIGHT * taper
-    x = u * MOUTH_HALF_WIDTH
-    y = MOUTH_Y + MOUTH_EDGE_RECESSION * u * u
-    z = MOUTH_CENTER_Z + MOUTH_BASE_LIFT * u * u + (0.5 - v) * 2.0 * half_thickness
-    return (x, y, z)
-
-# Mouth faces are wound counter-clockwise when seen from the front (-Y), so
-# normals point at the camera and smooth shading does not flip inside out. The
-# helper records each vertex's (u, v) alongside its index, letting every shape
-# key deform the mouth without re-deriving coordinates from world positions.
-def append_mouth(vertices, faces, materials, mouth_entries):
-    def add_vertex(u, v):
-        index = len(vertices)
-        vertices.append(mouth_point(u, v))
-        mouth_entries.append((index, u, v))
-        return index
-
-    left_corner = add_vertex(-1.0, 0.5)
-    columns = []
-    for column in range(1, MOUTH_SEGMENTS):
-        u = -1.0 + 2.0 * column / MOUTH_SEGMENTS
-        # Rows are stored top, middle, bottom so each pair forms one quad strip.
-        # Three rows give the open mouth a mid curve instead of two flat spans.
-        columns.append([add_vertex(u, 0.0), add_vertex(u, 0.5), add_vertex(u, 1.0)])
-    right_corner = add_vertex(1.0, 0.5)
-
-    faces.append((left_corner, columns[0][2], columns[0][1]))
-    materials.append(MOUTH_MATERIAL_SLOT)
-    faces.append((left_corner, columns[0][1], columns[0][0]))
-    materials.append(MOUTH_MATERIAL_SLOT)
-
-    for column in range(len(columns) - 1):
-        left = columns[column]
-        right = columns[column + 1]
-        faces.append((left[0], left[1], right[1], right[0]))
-        materials.append(MOUTH_MATERIAL_SLOT)
-        faces.append((left[1], left[2], right[2], right[1]))
-        materials.append(MOUTH_MATERIAL_SLOT)
-
-    last = columns[-1]
-    faces.append((last[0], last[1], right_corner))
-    materials.append(MOUTH_MATERIAL_SLOT)
-    faces.append((last[1], last[2], right_corner))
-    materials.append(MOUTH_MATERIAL_SLOT)
-
-# Source: mascot.head.face.assembly.face
-# Blender shape keys live on mesh data, so one Face object with separate eye and
-# mouth material slots is the only layout where a single key set drives both
-# regions. Eye vertex ranges are recorded before the mouth is appended because
-# key builders address vertices by index. The mesh is authored in world space
-# on the front (-Y) of the head ellipsoid, then parented to Head with the
-# shared inverse so it stays glued during later head posing.
-def build_face(collection, head, head_inverse, eye_material, mouth_material):
-    vertices = []
     faces = []
-    materials = []
-    eye_ranges = []
-    eye_radii = (EYE_RADIUS, EYE_DEPTH_RADIUS, EYE_RADIUS)
+    for segment in range(IRIS_SEGMENTS):
+        faces.append((0, index(1, segment), index(1, segment + 1)))
+    for ring in range(1, IRIS_RINGS):
+        for segment in range(IRIS_SEGMENTS):
+            faces.append(
+                (
+                    index(ring, segment),
+                    index(ring + 1, segment),
+                    index(ring + 1, segment + 1),
+                    index(ring, segment + 1),
+                )
+            )
 
-    for eye_x in (-EYE_OFFSET_X, EYE_OFFSET_X):
-        start = len(vertices)
-        append_uv_ellipsoid(
-            vertices,
-            faces,
-            materials,
-            (eye_x, EYE_CENTER_Y, EYE_CENTER_Z),
-            eye_radii,
-            EYE_SEGMENTS,
-            EYE_RINGS,
-            EYE_MATERIAL_SLOT,
-        )
-        eye_ranges.append((start, len(vertices), eye_x))
-
-    mouth_entries = []
-    append_mouth(vertices, faces, materials, mouth_entries)
-
-    mesh = bpy.data.meshes.new(DATA_PREFIX + "FaceMesh")
+    mesh = bpy.data.meshes.new(DATA_PREFIX + name + "Mesh")
     mesh.from_pydata(vertices, [], faces)
-    mesh.materials.append(eye_material)
-    mesh.materials.append(mouth_material)
-    for polygon, material_slot in zip(mesh.polygons, materials):
-        polygon.material_index = material_slot
+    mesh.materials.append(material)
+    for polygon in mesh.polygons:
+        polygon.use_smooth = True
+    mesh.update()
+    return mesh, apex_y
+
+# Builds three layers per eye: warm white eyeball, curved blue iris cap and a
+# small white glint. Side 'L' is viewer-right (+X) and 'R' is viewer-left (-X)
+# in the rendered portrait. Everything parents directly to MaeFemi because the
+# bust has no separate head pivot to carry them.
+def build_eyes(collection, root, sclera_material, iris_material, glint_material):
+    created = []
+    for side_sign, side in ((1.0, "L"), (-1.0, "R")):
+        eye_x = side_sign * EYE_X
+        center = (eye_x, EYE_Y, EYE_Z)
+
+        sclera_mesh = _sphere_mesh(
+            "EyeWhite_" + side,
+            (EYE_RADIUS, EYE_RADIUS, EYE_RADIUS),
+            SPHERE_SEGMENTS,
+            SPHERE_RINGS,
+        )
+        sclera_mesh.materials.append(sclera_material)
+        sclera = bpy.data.objects.new("EyeWhite_" + side, sclera_mesh)
+        collection.objects.link(sclera)
+        sclera.location = center
+        sclera.parent = root
+        created.append(sclera)
+
+        iris_mesh, apex_y = _iris_cap_mesh("Iris_" + side, iris_material)
+        iris = bpy.data.objects.new("Iris_" + side, iris_mesh)
+        collection.objects.link(iris)
+        iris.location = (eye_x, apex_y, EYE_Z)
+        iris.parent = root
+        created.append(iris)
+
+        glint_mesh = _sphere_mesh(
+            "Glint_" + side, GLINT_RADII, GLINT_SEGMENTS, GLINT_RINGS
+        )
+        glint_mesh.materials.append(glint_material)
+        glint = bpy.data.objects.new("Glint_" + side, glint_mesh)
+        collection.objects.link(glint)
+        glint.location = (
+            eye_x + GLINT_OFFSET[0],
+            GLINT_CENTER_Y,
+            EYE_Z + GLINT_OFFSET[2],
+        )
+        glint.parent = root
+        created.append(glint)
+    return created
+
+# Source: mascot.head.hair.layout.paths
+# Hair layout for the MaeFemi portrait. The cap is a conforming shell over a
+# cranium ellipsoid fitted to the embedded head cage: its radii are the base
+# ellipsoid plus a radial offset that is thickest at the crown and tucks to
+# 8 mm at the hairline, so there is no floating visor edge. HAIR_Z_TABLE maps
+# azimuth (0 = front, 90 = side, 180 = back) to a target hairline height; the
+# cap samples down from the pole to that boundary. Hairline sits at z=0.672 on
+# the forehead, sweeps down toward the temples, clears the ears at the sides,
+# and reaches the nape at z=0.205 beneath the overlapping back locks.
+HAIR_CAP_NAME = "Hair_Cap"
+HAIR_CAP_CENTER = (0.0, 0.006, 0.422)
+HAIR_CAP_RADII = (0.279, 0.252, 0.318)
+HAIR_CAP_EDGE_OFFSET = 0.008
+HAIR_CAP_CROWN_OFFSET = 0.024
+HAIR_CAP_SEGMENTS = 72
+HAIR_CAP_RINGS = 20
+HAIR_CAP_THICKNESS = 0.006
+HAIR_CAP_SUBDIVISION = 1
+HAIR_Z_TABLE = (
+    (0.0, 0.672),
+    (30.0, 0.660),
+    (50.0, 0.632),
+    (65.0, 0.588),
+    (80.0, 0.515),
+    (95.0, 0.405),
+    (120.0, 0.300),
+    (150.0, 0.230),
+    (180.0, 0.205),
+)
+
+# Hair groups are ordered by flow family: crown sweeps, swept fringe, diagonal
+# bangs, front curtains, inner face-framing layers, back/side fall, side-fill
+# and fine temple edges. Each entry is (object name, guide radius, Y
+# flattening, points), where points are (x, y, z, radius multiplier). The 78
+# guides form broad locks plus 702 fine children; guide radius scales lock
+# width, flattening keeps locks ribbon-like, and root-to-tip multipliers taper
+# both layers so the continuous mass defines the silhouette.
+HAIR_STRANDS = (
+    (
+        "Hair_Crown",
+        0.019,
+        0.5,
+        (
+            (0.06, -0.06, 0.745, 0.5),
+            (0, -0.13, 0.724, 0.95),
+            (-0.08, -0.16, 0.69, 1),
+            (-0.17, -0.14, 0.642, 0.95),
+            (-0.245, -0.09, 0.585, 0.8),
+            (-0.29, -0.02, 0.52, 0.15),
+        ),
+    ),
+    (
+        "Hair_Crown",
+        0.019,
+        0.5,
+        (
+            (0.05, -0.04, 0.748, 0.5),
+            (-0.03, -0.09, 0.742, 0.95),
+            (-0.12, -0.1, 0.716, 0.98),
+            (-0.21, -0.08, 0.668, 0.9),
+            (-0.275, -0.03, 0.6, 0.72),
+            (-0.3, 0.02, 0.53, 0.15),
+        ),
+    ),
+    (
+        "Hair_Crown",
+        0.019,
+        0.5,
+        (
+            (0.065, -0.06, 0.743, 0.5),
+            (0.12, -0.105, 0.716, 0.95),
+            (0.185, -0.115, 0.668, 0.98),
+            (0.24, -0.085, 0.612, 0.85),
+            (0.275, -0.04, 0.552, 0.15),
+        ),
+    ),
+    (
+        "Hair_Crown",
+        0.018,
+        0.5,
+        (
+            (0.06, -0.03, 0.748, 0.45),
+            (0.1, -0.07, 0.738, 0.9),
+            (0.15, -0.06, 0.71, 0.9),
+            (0.2, -0.02, 0.665, 0.8),
+            (0.235, 0.02, 0.61, 0.15),
+        ),
+    ),
+    (
+        "Hair_Crown",
+        0.017,
+        0.5,
+        (
+            (0.045, -0.01, 0.75, 0.45),
+            (-0.02, -0.045, 0.752, 0.9),
+            (-0.09, -0.045, 0.735, 0.92),
+            (-0.16, -0.015, 0.695, 0.82),
+            (-0.21, 0.03, 0.64, 0.15),
+        ),
+    ),
+    (
+        "Hair_Bangs",
+        0.015,
+        0.58,
+        (
+            (0.04, -0.075, 0.742, 0.5),
+            (0.1, -0.118, 0.704, 0.92),
+            (0.165, -0.118, 0.662, 0.95),
+            (0.218, -0.088, 0.602, 0.8),
+            (0.255, -0.055, 0.53, 0.15),
+        ),
+    ),
+    (
+        "Hair_Bangs",
+        0.016,
+        0.58,
+        (
+            (0.052, -0.082, 0.736, 0.5),
+            (0.098, -0.13, 0.696, 0.9),
+            (0.15, -0.13, 0.654, 0.92),
+            (0.2, -0.102, 0.592, 0.75),
+            (0.24, -0.058, 0.52, 0.15),
+        ),
+    ),
+    (
+        "Hair_Bangs",
+        0.014,
+        0.58,
+        (
+            (0.028, -0.072, 0.746, 0.5),
+            (0.05, -0.12, 0.712, 0.88),
+            (0.115, -0.136, 0.678, 0.9),
+            (0.185, -0.108, 0.622, 0.72),
+            (0.238, -0.06, 0.555, 0.15),
+        ),
+    ),
+    (
+        "Hair_Bangs",
+        0.016,
+        0.58,
+        (
+            (0.028, -0.075, 0.744, 0.5),
+            (-0.04, -0.12, 0.705, 0.9),
+            (-0.112, -0.12, 0.66, 0.92),
+            (-0.18, -0.09, 0.6, 0.76),
+            (-0.235, -0.045, 0.53, 0.15),
+        ),
+    ),
+    (
+        "Hair_Bangs",
+        0.014,
+        0.58,
+        (
+            (0.036, -0.082, 0.736, 0.5),
+            (-0.02, -0.13, 0.702, 0.88),
+            (-0.09, -0.132, 0.662, 0.9),
+            (-0.155, -0.1, 0.606, 0.72),
+            (-0.215, -0.05, 0.545, 0.15),
+        ),
+    ),
+    (
+        "Hair_Front_R",
+        0.018,
+        0.58,
+        (
+            (0.15, -0.13, 0.625, 0.55),
+            (0.235, -0.155, 0.55, 0.95),
+            (0.29, -0.155, 0.45, 1),
+            (0.305, -0.165, 0.34, 0.95),
+            (0.275, -0.18, 0.22, 0.85),
+            (0.3, -0.19, 0.11, 0.7),
+            (0.28, -0.195, 0.04, 0.14),
+        ),
+    ),
+    (
+        "Hair_Front_R",
+        0.018,
+        0.58,
+        (
+            (0.132, -0.122, 0.632, 0.55),
+            (0.217, -0.147, 0.558, 0.92),
+            (0.272, -0.148, 0.462, 0.95),
+            (0.288, -0.156, 0.355, 0.9),
+            (0.26, -0.17, 0.245, 0.8),
+            (0.282, -0.18, 0.145, 0.62),
+            (0.264, -0.183, 0.075, 0.14),
+        ),
+    ),
+    (
+        "Hair_Front_R",
+        0.018,
+        0.58,
+        (
+            (0.168, -0.138, 0.616, 0.55),
+            (0.252, -0.162, 0.54, 0.92),
+            (0.305, -0.16, 0.438, 0.96),
+            (0.318, -0.17, 0.33, 0.9),
+            (0.29, -0.182, 0.21, 0.78),
+            (0.305, -0.19, 0.115, 0.6),
+            (0.294, -0.19, 0.055, 0.14),
+        ),
+    ),
+    (
+        "Hair_Front_R",
+        0.018,
+        0.58,
+        (
+            (0.198, -0.17, 0.555, 0.45),
+            (0.255, -0.2, 0.47, 0.8),
+            (0.255, -0.205, 0.37, 0.9),
+            (0.275, -0.215, 0.28, 0.72),
+            (0.25, -0.21, 0.195, 0.14),
+        ),
+    ),
+    (
+        "Hair_Front_R",
+        0.018,
+        0.58,
+        (
+            (0.22, -0.1, 0.58, 0.5),
+            (0.3, -0.11, 0.49, 0.9),
+            (0.335, -0.12, 0.38, 0.95),
+            (0.31, -0.14, 0.27, 0.85),
+            (0.335, -0.15, 0.17, 0.68),
+            (0.315, -0.155, 0.06, 0.14),
+        ),
+    ),
+    (
+        "Hair_Front_R",
+        0.018,
+        0.58,
+        (
+            (0.2, -0.06, 0.62, 0.5),
+            (0.29, -0.07, 0.53, 0.9),
+            (0.335, -0.075, 0.42, 0.95),
+            (0.315, -0.085, 0.3, 0.85),
+            (0.345, -0.1, 0.18, 0.68),
+            (0.32, -0.11, 0.05, 0.14),
+        ),
+    ),
+    (
+        "Hair_Front_L",
+        0.018,
+        0.58,
+        (
+            (-0.15, -0.13, 0.625, 0.55),
+            (-0.235, -0.155, 0.552, 0.95),
+            (-0.288, -0.155, 0.452, 1),
+            (-0.304, -0.165, 0.342, 0.95),
+            (-0.272, -0.18, 0.222, 0.85),
+            (-0.298, -0.19, 0.108, 0.7),
+            (-0.278, -0.195, 0.038, 0.14),
+        ),
+    ),
+    (
+        "Hair_Front_L",
+        0.018,
+        0.58,
+        (
+            (-0.132, -0.122, 0.632, 0.55),
+            (-0.217, -0.147, 0.56, 0.92),
+            (-0.27, -0.148, 0.464, 0.95),
+            (-0.286, -0.156, 0.358, 0.9),
+            (-0.258, -0.17, 0.248, 0.8),
+            (-0.28, -0.18, 0.148, 0.62),
+            (-0.262, -0.183, 0.078, 0.14),
+        ),
+    ),
+    (
+        "Hair_Front_L",
+        0.018,
+        0.58,
+        (
+            (-0.168, -0.138, 0.616, 0.55),
+            (-0.25, -0.162, 0.542, 0.92),
+            (-0.303, -0.16, 0.44, 0.96),
+            (-0.316, -0.17, 0.332, 0.9),
+            (-0.288, -0.182, 0.212, 0.78),
+            (-0.303, -0.19, 0.118, 0.6),
+            (-0.292, -0.19, 0.058, 0.14),
+        ),
+    ),
+    (
+        "Hair_Front_L",
+        0.018,
+        0.58,
+        (
+            (-0.198, -0.17, 0.555, 0.45),
+            (-0.255, -0.2, 0.47, 0.8),
+            (-0.253, -0.205, 0.37, 0.9),
+            (-0.273, -0.215, 0.28, 0.72),
+            (-0.248, -0.21, 0.195, 0.14),
+        ),
+    ),
+    (
+        "Hair_Front_L",
+        0.018,
+        0.58,
+        (
+            (-0.22, -0.1, 0.58, 0.5),
+            (-0.3, -0.11, 0.49, 0.9),
+            (-0.335, -0.12, 0.38, 0.95),
+            (-0.31, -0.14, 0.27, 0.85),
+            (-0.335, -0.15, 0.17, 0.68),
+            (-0.315, -0.155, 0.06, 0.14),
+        ),
+    ),
+    (
+        "Hair_Front_L",
+        0.018,
+        0.58,
+        (
+            (-0.2, -0.06, 0.62, 0.5),
+            (-0.29, -0.07, 0.53, 0.9),
+            (-0.335, -0.075, 0.42, 0.95),
+            (-0.315, -0.085, 0.3, 0.85),
+            (-0.345, -0.1, 0.18, 0.68),
+            (-0.32, -0.11, 0.05, 0.14),
+        ),
+    ),
+    (
+        "Hair_Back_R",
+        0.018,
+        0.58,
+        (
+            (0.16, 0, 0.65, 0.5),
+            (0.25, 0.02, 0.56, 0.9),
+            (0.322, 0.02, 0.45, 0.98),
+            (0.318, 0.02, 0.33, 0.9),
+            (0.345, 0.01, 0.2, 0.72),
+            (0.32, 0, 0.065, 0.14),
+        ),
+    ),
+    (
+        "Hair_Back_R",
+        0.018,
+        0.58,
+        (
+            (0.14, 0.06, 0.66, 0.5),
+            (0.23, 0.09, 0.565, 0.9),
+            (0.305, 0.1, 0.45, 0.95),
+            (0.3, 0.11, 0.32, 0.88),
+            (0.325, 0.12, 0.19, 0.7),
+            (0.3, 0.125, 0.05, 0.14),
+        ),
+    ),
+    (
+        "Hair_Back_R",
+        0.018,
+        0.58,
+        (
+            (0.105, 0.125, 0.665, 0.5),
+            (0.19, 0.155, 0.57, 0.9),
+            (0.27, 0.175, 0.45, 0.95),
+            (0.265, 0.19, 0.32, 0.88),
+            (0.295, 0.205, 0.19, 0.72),
+            (0.27, 0.21, 0.06, 0.14),
+        ),
+    ),
+    (
+        "Hair_Back_R",
+        0.018,
+        0.58,
+        (
+            (0.075, 0.175, 0.665, 0.5),
+            (0.15, 0.21, 0.575, 0.9),
+            (0.225, 0.235, 0.455, 0.95),
+            (0.22, 0.25, 0.325, 0.88),
+            (0.25, 0.265, 0.195, 0.72),
+            (0.225, 0.27, 0.065, 0.14),
+        ),
+    ),
+    (
+        "Hair_Back_R",
+        0.018,
+        0.58,
+        (
+            (0.03, 0.21, 0.66, 0.5),
+            (0.08, 0.255, 0.58, 0.88),
+            (0.13, 0.28, 0.46, 0.92),
+            (0.105, 0.295, 0.33, 0.85),
+            (0.135, 0.305, 0.2, 0.7),
+            (0.11, 0.3, 0.075, 0.14),
+        ),
+    ),
+    (
+        "Hair_Back_L",
+        0.018,
+        0.58,
+        (
+            (-0.16, 0, 0.65, 0.5),
+            (-0.25, 0.02, 0.56, 0.9),
+            (-0.322, 0.02, 0.45, 0.98),
+            (-0.318, 0.02, 0.33, 0.9),
+            (-0.345, 0.01, 0.2, 0.72),
+            (-0.32, 0, 0.065, 0.14),
+        ),
+    ),
+    (
+        "Hair_Back_L",
+        0.018,
+        0.58,
+        (
+            (-0.14, 0.06, 0.66, 0.5),
+            (-0.23, 0.09, 0.565, 0.9),
+            (-0.305, 0.1, 0.45, 0.95),
+            (-0.3, 0.11, 0.32, 0.88),
+            (-0.325, 0.12, 0.19, 0.7),
+            (-0.3, 0.125, 0.05, 0.14),
+        ),
+    ),
+    (
+        "Hair_Back_L",
+        0.018,
+        0.58,
+        (
+            (-0.105, 0.125, 0.665, 0.5),
+            (-0.19, 0.155, 0.57, 0.9),
+            (-0.27, 0.175, 0.45, 0.95),
+            (-0.265, 0.19, 0.32, 0.88),
+            (-0.295, 0.205, 0.19, 0.72),
+            (-0.27, 0.21, 0.06, 0.14),
+        ),
+    ),
+    (
+        "Hair_Back_L",
+        0.018,
+        0.58,
+        (
+            (-0.075, 0.175, 0.665, 0.5),
+            (-0.15, 0.21, 0.575, 0.9),
+            (-0.225, 0.235, 0.455, 0.95),
+            (-0.22, 0.25, 0.325, 0.88),
+            (-0.25, 0.265, 0.195, 0.72),
+            (-0.225, 0.27, 0.065, 0.14),
+        ),
+    ),
+    (
+        "Hair_Back_L",
+        0.018,
+        0.58,
+        (
+            (-0.03, 0.21, 0.66, 0.5),
+            (-0.08, 0.255, 0.58, 0.88),
+            (-0.13, 0.28, 0.46, 0.92),
+            (-0.105, 0.295, 0.33, 0.85),
+            (-0.135, 0.305, 0.2, 0.7),
+            (-0.11, 0.3, 0.075, 0.14),
+        ),
+    ),
+    (
+        "Hair_Inner_R",
+        0.018,
+        0.58,
+        (
+            (0.215, 0.025, 0.56, 0.5),
+            (0.28, 0.04, 0.48, 0.92),
+            (0.3, 0.045, 0.39, 1),
+            (0.285, 0.05, 0.29, 0.9),
+            (0.31, 0.055, 0.19, 0.72),
+            (0.29, 0.06, 0.08, 0.14),
+        ),
+    ),
+    (
+        "Hair_Inner_R",
+        0.018,
+        0.58,
+        (
+            (0.18, 0.1, 0.54, 0.5),
+            (0.25, 0.125, 0.46, 0.92),
+            (0.275, 0.14, 0.37, 1),
+            (0.26, 0.15, 0.27, 0.9),
+            (0.285, 0.16, 0.175, 0.72),
+            (0.265, 0.165, 0.07, 0.14),
+        ),
+    ),
+    (
+        "Hair_Inner_R",
+        0.018,
+        0.58,
+        (
+            (0.235, -0.01, 0.54, 0.45),
+            (0.292, -0.01, 0.455, 0.9),
+            (0.305, -0.005, 0.36, 0.95),
+            (0.292, 0.005, 0.265, 0.86),
+            (0.312, 0.01, 0.17, 0.68),
+            (0.298, 0.015, 0.065, 0.14),
+        ),
+    ),
+    (
+        "Hair_Inner_L",
+        0.018,
+        0.58,
+        (
+            (-0.215, 0.025, 0.56, 0.5),
+            (-0.28, 0.04, 0.48, 0.92),
+            (-0.3, 0.045, 0.39, 1),
+            (-0.285, 0.05, 0.29, 0.9),
+            (-0.31, 0.055, 0.19, 0.72),
+            (-0.29, 0.06, 0.08, 0.14),
+        ),
+    ),
+    (
+        "Hair_Inner_L",
+        0.018,
+        0.58,
+        (
+            (-0.18, 0.1, 0.54, 0.5),
+            (-0.25, 0.125, 0.46, 0.92),
+            (-0.275, 0.14, 0.37, 1),
+            (-0.26, 0.15, 0.27, 0.9),
+            (-0.285, 0.16, 0.175, 0.72),
+            (-0.265, 0.165, 0.07, 0.14),
+        ),
+    ),
+    (
+        "Hair_Inner_L",
+        0.018,
+        0.58,
+        (
+            (-0.235, -0.01, 0.54, 0.45),
+            (-0.292, -0.01, 0.455, 0.9),
+            (-0.305, -0.005, 0.36, 0.95),
+            (-0.292, 0.005, 0.265, 0.86),
+            (-0.312, 0.01, 0.17, 0.68),
+            (-0.298, 0.015, 0.065, 0.14),
+        ),
+    ),
+    (
+        "Hair_Back_Center",
+        0.015,
+        0.58,
+        (
+            (-0.02, 0.22, 0.65, 0.5),
+            (-0.035, 0.262, 0.53, 0.88),
+            (-0.015, 0.285, 0.4, 0.92),
+            (-0.03, 0.295, 0.27, 0.85),
+            (-0.01, 0.3, 0.14, 0.7),
+            (-0.025, 0.295, 0.055, 0.14),
+        ),
+    ),
+    (
+        "Hair_Back_Center",
+        0.015,
+        0.58,
+        (
+            (0.02, 0.22, 0.65, 0.5),
+            (0.035, 0.262, 0.53, 0.88),
+            (0.015, 0.285, 0.4, 0.92),
+            (0.03, 0.295, 0.27, 0.85),
+            (0.01, 0.3, 0.14, 0.7),
+            (0.025, 0.295, 0.055, 0.14),
+        ),
+    ),
+    (
+        "Hair_Crown",
+        0.017,
+        0.5,
+        (
+            (0.055, -0.035, 0.748, 0.5),
+            (0.1, -0.06, 0.738, 0.9),
+            (0.155, -0.055, 0.706, 0.9),
+            (0.21, -0.025, 0.66, 0.8),
+            (0.25, 0.015, 0.605, 0.15),
+        ),
+    ),
+    (
+        "Hair_Crown",
+        0.017,
+        0.5,
+        (
+            (0.045, -0.055, 0.742, 0.5),
+            (-0.03, -0.1, 0.724, 0.9),
+            (-0.105, -0.115, 0.69, 0.95),
+            (-0.18, -0.09, 0.645, 0.85),
+            (-0.245, -0.045, 0.59, 0.7),
+            (-0.285, 0.005, 0.53, 0.15),
+        ),
+    ),
+    (
+        "Hair_Crown",
+        0.017,
+        0.5,
+        (
+            (0.035, 0.005, 0.75, 0.5),
+            (-0.02, 0.025, 0.75, 0.9),
+            (-0.09, 0.05, 0.728, 0.92),
+            (-0.16, 0.08, 0.68, 0.85),
+            (-0.215, 0.11, 0.62, 0.75),
+            (-0.26, 0.15, 0.56, 0.15),
+        ),
+    ),
+    (
+        "Hair_Crown",
+        0.017,
+        0.5,
+        (
+            (0.04, 0.01, 0.75, 0.5),
+            (0.1, 0.035, 0.74, 0.9),
+            (0.17, 0.06, 0.7, 0.9),
+            (0.225, 0.085, 0.65, 0.82),
+            (0.265, 0.12, 0.59, 0.72),
+            (0.3, 0.16, 0.53, 0.15),
+        ),
+    ),
+    (
+        "Hair_Bangs",
+        0.011,
+        0.55,
+        (
+            (0.05, -0.09, 0.735, 0.45),
+            (0.09, -0.135, 0.704, 0.85),
+            (0.14, -0.142, 0.668, 0.8),
+            (0.185, -0.125, 0.62, 0.6),
+            (0.215, -0.09, 0.57, 0.12),
+        ),
+    ),
+    (
+        "Hair_Bangs",
+        0.011,
+        0.55,
+        (
+            (0.03, -0.09, 0.738, 0.45),
+            (-0.035, -0.135, 0.708, 0.85),
+            (-0.095, -0.14, 0.674, 0.8),
+            (-0.15, -0.12, 0.63, 0.6),
+            (-0.195, -0.085, 0.585, 0.12),
+        ),
+    ),
+    (
+        "Hair_Bangs",
+        0.012,
+        0.55,
+        (
+            (0.06, -0.075, 0.742, 0.45),
+            (0.115, -0.105, 0.714, 0.85),
+            (0.17, -0.1, 0.678, 0.82),
+            (0.215, -0.07, 0.628, 0.62),
+            (0.25, -0.035, 0.565, 0.12),
+        ),
+    ),
+    (
+        "Hair_Front_R",
+        0.016,
+        0.58,
+        (
+            (0.155, -0.115, 0.64, 0.5),
+            (0.24, -0.135, 0.565, 0.95),
+            (0.3, -0.135, 0.46, 1),
+            (0.32, -0.145, 0.35, 0.92),
+            (0.295, -0.16, 0.235, 0.82),
+            (0.315, -0.17, 0.13, 0.65),
+            (0.298, -0.172, 0.06, 0.14),
+        ),
+    ),
+    (
+        "Hair_Front_R",
+        0.016,
+        0.58,
+        (
+            (0.14, -0.105, 0.648, 0.5),
+            (0.225, -0.125, 0.58, 0.92),
+            (0.285, -0.13, 0.48, 0.96),
+            (0.3, -0.14, 0.37, 0.9),
+            (0.272, -0.155, 0.26, 0.8),
+            (0.29, -0.165, 0.17, 0.62),
+            (0.274, -0.168, 0.105, 0.14),
+        ),
+    ),
+    (
+        "Hair_Front_R",
+        0.017,
+        0.58,
+        (
+            (0.23, -0.055, 0.59, 0.5),
+            (0.305, -0.065, 0.5, 0.92),
+            (0.345, -0.07, 0.39, 0.98),
+            (0.32, -0.085, 0.28, 0.88),
+            (0.348, -0.1, 0.17, 0.7),
+            (0.33, -0.11, 0.055, 0.14),
+        ),
+    ),
+    (
+        "Hair_Front_L",
+        0.016,
+        0.58,
+        (
+            (-0.155, -0.115, 0.64, 0.5),
+            (-0.24, -0.135, 0.565, 0.95),
+            (-0.3, -0.135, 0.46, 1),
+            (-0.32, -0.145, 0.35, 0.92),
+            (-0.295, -0.16, 0.235, 0.82),
+            (-0.315, -0.17, 0.13, 0.65),
+            (-0.298, -0.172, 0.06, 0.14),
+        ),
+    ),
+    (
+        "Hair_Front_L",
+        0.016,
+        0.58,
+        (
+            (-0.14, -0.105, 0.648, 0.5),
+            (-0.225, -0.125, 0.58, 0.92),
+            (-0.285, -0.13, 0.48, 0.96),
+            (-0.3, -0.14, 0.37, 0.9),
+            (-0.272, -0.155, 0.26, 0.8),
+            (-0.29, -0.165, 0.17, 0.62),
+            (-0.274, -0.168, 0.105, 0.14),
+        ),
+    ),
+    (
+        "Hair_Front_L",
+        0.017,
+        0.58,
+        (
+            (-0.23, -0.055, 0.59, 0.5),
+            (-0.305, -0.065, 0.5, 0.92),
+            (-0.345, -0.07, 0.39, 0.98),
+            (-0.32, -0.085, 0.28, 0.88),
+            (-0.348, -0.1, 0.17, 0.7),
+            (-0.33, -0.11, 0.055, 0.14),
+        ),
+    ),
+    (
+        "Hair_Inner_R",
+        0.017,
+        0.58,
+        (
+            (0.245, -0.02, 0.51, 0.5),
+            (0.292, -0.015, 0.43, 0.92),
+            (0.305, -0.008, 0.34, 1),
+            (0.288, 0, 0.25, 0.9),
+            (0.308, 0.008, 0.16, 0.72),
+            (0.292, 0.015, 0.045, 0.14),
+        ),
+    ),
+    (
+        "Hair_Inner_R",
+        0.017,
+        0.58,
+        (
+            (0.2, 0.06, 0.565, 0.5),
+            (0.272, 0.075, 0.485, 0.9),
+            (0.295, 0.085, 0.385, 1),
+            (0.275, 0.095, 0.285, 0.9),
+            (0.298, 0.105, 0.18, 0.72),
+            (0.28, 0.112, 0.07, 0.14),
+        ),
+    ),
+    (
+        "Hair_Inner_L",
+        0.017,
+        0.58,
+        (
+            (-0.245, -0.02, 0.51, 0.5),
+            (-0.292, -0.015, 0.43, 0.92),
+            (-0.305, -0.008, 0.34, 1),
+            (-0.288, 0, 0.25, 0.9),
+            (-0.308, 0.008, 0.16, 0.72),
+            (-0.292, 0.015, 0.045, 0.14),
+        ),
+    ),
+    (
+        "Hair_Inner_L",
+        0.017,
+        0.58,
+        (
+            (-0.2, 0.06, 0.565, 0.5),
+            (-0.272, 0.075, 0.485, 0.9),
+            (-0.295, 0.085, 0.385, 1),
+            (-0.275, 0.095, 0.285, 0.9),
+            (-0.298, 0.105, 0.18, 0.72),
+            (-0.28, 0.112, 0.07, 0.14),
+        ),
+    ),
+    (
+        "Hair_Back_R",
+        0.016,
+        0.58,
+        (
+            (0.12, 0.08, 0.66, 0.5),
+            (0.23, 0.105, 0.57, 0.92),
+            (0.3, 0.12, 0.45, 0.98),
+            (0.29, 0.135, 0.32, 0.9),
+            (0.32, 0.15, 0.19, 0.72),
+            (0.3, 0.155, 0.055, 0.14),
+        ),
+    ),
+    (
+        "Hair_Back_R",
+        0.016,
+        0.58,
+        (
+            (0.06, 0.14, 0.67, 0.5),
+            (0.14, 0.18, 0.58, 0.9),
+            (0.21, 0.2, 0.46, 0.95),
+            (0.2, 0.22, 0.33, 0.88),
+            (0.23, 0.235, 0.2, 0.72),
+            (0.205, 0.24, 0.07, 0.14),
+        ),
+    ),
+    (
+        "Hair_Back_L",
+        0.016,
+        0.58,
+        (
+            (-0.12, 0.08, 0.66, 0.5),
+            (-0.23, 0.105, 0.57, 0.92),
+            (-0.3, 0.12, 0.45, 0.98),
+            (-0.29, 0.135, 0.32, 0.9),
+            (-0.32, 0.15, 0.19, 0.72),
+            (-0.3, 0.155, 0.055, 0.14),
+        ),
+    ),
+    (
+        "Hair_Back_L",
+        0.016,
+        0.58,
+        (
+            (-0.06, 0.14, 0.67, 0.5),
+            (-0.14, 0.18, 0.58, 0.9),
+            (-0.21, 0.2, 0.46, 0.95),
+            (-0.2, 0.22, 0.33, 0.88),
+            (-0.23, 0.235, 0.2, 0.72),
+            (-0.205, 0.24, 0.07, 0.14),
+        ),
+    ),
+    (
+        "Hair_Back_Center",
+        0.015,
+        0.58,
+        (
+            (-0.06, 0.2, 0.66, 0.5),
+            (-0.11, 0.245, 0.56, 0.88),
+            (-0.07, 0.27, 0.42, 0.92),
+            (-0.12, 0.285, 0.28, 0.85),
+            (-0.08, 0.29, 0.15, 0.7),
+            (-0.1, 0.285, 0.06, 0.14),
+        ),
+    ),
+    (
+        "Hair_Back_Center",
+        0.015,
+        0.58,
+        (
+            (0.06, 0.2, 0.66, 0.5),
+            (0.11, 0.245, 0.56, 0.88),
+            (0.07, 0.27, 0.42, 0.92),
+            (0.12, 0.285, 0.28, 0.85),
+            (0.08, 0.29, 0.15, 0.7),
+            (0.1, 0.285, 0.06, 0.14),
+        ),
+    ),
+    (
+        "Hair_Edges_R",
+        0.0065,
+        0.62,
+        (
+            (0.15, -0.175, 0.6, 0.45),
+            (0.185, -0.165, 0.565, 0.85),
+            (0.21, -0.14, 0.525, 0.75),
+            (0.228, -0.115, 0.485, 0.5),
+            (0.236, -0.095, 0.45, 0.1),
+        ),
+    ),
+    (
+        "Hair_Edges_R",
+        0.0065,
+        0.62,
+        (
+            (0.11, -0.18, 0.615, 0.45),
+            (0.145, -0.178, 0.592, 0.8),
+            (0.175, -0.162, 0.56, 0.68),
+            (0.197, -0.137, 0.525, 0.48),
+            (0.208, -0.12, 0.495, 0.1),
+        ),
+    ),
+    (
+        "Hair_Edges_L",
+        0.0065,
+        0.62,
+        (
+            (-0.15, -0.175, 0.6, 0.45),
+            (-0.185, -0.165, 0.565, 0.85),
+            (-0.21, -0.14, 0.525, 0.75),
+            (-0.228, -0.115, 0.485, 0.5),
+            (-0.236, -0.095, 0.45, 0.1),
+        ),
+    ),
+    (
+        "Hair_Edges_L",
+        0.0065,
+        0.62,
+        (
+            (-0.11, -0.18, 0.615, 0.45),
+            (-0.145, -0.178, 0.592, 0.8),
+            (-0.175, -0.162, 0.56, 0.68),
+            (-0.197, -0.137, 0.525, 0.48),
+            (-0.208, -0.12, 0.495, 0.1),
+        ),
+    ),
+    (
+        "Hair_Sidefill",
+        0.017,
+        0.55,
+        (
+            (0.26, 0, 0.5, 0.5),
+            (0.3, 0.03, 0.45, 0.85),
+            (0.318, 0.06, 0.39, 0.9),
+            (0.3, 0.09, 0.33, 0.82),
+            (0.315, 0.12, 0.26, 0.7),
+            (0.3, 0.14, 0.2, 0.15),
+        ),
+    ),
+    (
+        "Hair_Sidefill",
+        0.017,
+        0.55,
+        (
+            (0.24, 0.07, 0.52, 0.5),
+            (0.285, 0.1, 0.46, 0.85),
+            (0.305, 0.13, 0.4, 0.9),
+            (0.295, 0.16, 0.34, 0.82),
+            (0.31, 0.19, 0.27, 0.7),
+            (0.295, 0.21, 0.22, 0.15),
+        ),
+    ),
+    (
+        "Hair_Sidefill",
+        0.017,
+        0.55,
+        (
+            (-0.26, 0, 0.5, 0.5),
+            (-0.3, 0.03, 0.45, 0.85),
+            (-0.318, 0.06, 0.39, 0.9),
+            (-0.3, 0.09, 0.33, 0.82),
+            (-0.315, 0.12, 0.26, 0.7),
+            (-0.3, 0.14, 0.2, 0.15),
+        ),
+    ),
+    (
+        "Hair_Sidefill",
+        0.017,
+        0.55,
+        (
+            (-0.24, 0.07, 0.52, 0.5),
+            (-0.285, 0.1, 0.46, 0.85),
+            (-0.305, 0.13, 0.4, 0.9),
+            (-0.295, 0.16, 0.34, 0.82),
+            (-0.31, 0.19, 0.27, 0.7),
+            (-0.295, 0.21, 0.22, 0.15),
+        ),
+    ),
+    (
+        "Hair_Bangs_Sweep",
+        0.018,
+        0.55,
+        (
+            (0.04, -0.07, 0.748, 0.5),
+            (-0.01, -0.16, 0.72, 0.85),
+            (-0.08, -0.205, 0.69, 0.9),
+            (-0.15, -0.2, 0.645, 0.85),
+            (-0.21, -0.17, 0.6, 0.7),
+            (-0.26, -0.12, 0.55, 0.15),
+        ),
+    ),
+    (
+        "Hair_Bangs_Sweep",
+        0.018,
+        0.55,
+        (
+            (0.03, -0.07, 0.75, 0.5),
+            (-0.03, -0.15, 0.73, 0.85),
+            (-0.11, -0.19, 0.7, 0.9),
+            (-0.18, -0.18, 0.66, 0.85),
+            (-0.24, -0.14, 0.61, 0.7),
+            (-0.285, -0.09, 0.56, 0.15),
+        ),
+    ),
+    (
+        "Hair_Bangs_Sweep",
+        0.018,
+        0.55,
+        (
+            (0.035, -0.065, 0.75, 0.5),
+            (0, -0.14, 0.735, 0.85),
+            (-0.06, -0.19, 0.71, 0.88),
+            (-0.12, -0.2, 0.675, 0.82),
+            (-0.17, -0.19, 0.64, 0.68),
+            (-0.215, -0.16, 0.6, 0.15),
+        ),
+    ),
+    (
+        "Hair_Sidefill",
+        0.02,
+        0.5,
+        (
+            (0.18, -0.075, 0.675, 0.45),
+            (0.22, -0.13, 0.62, 0.9),
+            (0.245, -0.155, 0.55, 0.95),
+            (0.265, -0.15, 0.46, 0.9),
+            (0.28, -0.115, 0.35, 0.72),
+            (0.30, -0.08, 0.23, 0.15),
+        ),
+    ),
+    (
+        "Hair_Sidefill",
+        0.02,
+        0.5,
+        (
+            (0.205, -0.025, 0.66, 0.45),
+            (0.235, -0.075, 0.60, 0.9),
+            (0.255, -0.095, 0.52, 0.9),
+            (0.275, -0.07, 0.42, 0.82),
+            (0.295, -0.02, 0.3, 0.68),
+            (0.29, 0.03, 0.17, 0.15),
+        ),
+    ),
+    (
+        "Hair_Sidefill",
+        0.02,
+        0.5,
+        (
+            (-0.18, -0.075, 0.675, 0.45),
+            (-0.22, -0.13, 0.62, 0.9),
+            (-0.245, -0.155, 0.55, 0.95),
+            (-0.265, -0.15, 0.46, 0.9),
+            (-0.28, -0.115, 0.35, 0.72),
+            (-0.30, -0.08, 0.23, 0.15),
+        ),
+    ),
+    (
+        "Hair_Sidefill",
+        0.02,
+        0.5,
+        (
+            (-0.205, -0.025, 0.66, 0.45),
+            (-0.235, -0.075, 0.60, 0.9),
+            (-0.255, -0.095, 0.52, 0.9),
+            (-0.275, -0.07, 0.42, 0.82),
+            (-0.295, -0.02, 0.3, 0.68),
+            (-0.29, 0.03, 0.17, 0.15),
+        ),
+    ),
+)
+
+# Source: mascot.head.hair.shell.hair
+# Guide paths now make the broad, continuous locks that carry the silhouette.
+# A smaller family of child filaments adds texture on top; reducing their count
+# and highlight strength avoids the separated-string look from the earlier pass.
+CHILDREN_PER_GUIDE = 9
+CHILD_RADIUS_RATIO_MIN = 0.16
+CHILD_RADIUS_RATIO_MAX = 0.24
+CHILD_FLATTEN_RATIO = 0.58
+GUIDE_LOCK_RADIUS_SCALE = 1.35
+GUIDE_LOCK_FLATTEN = 0.18
+SPREAD_X = 0.020
+SPREAD_Y = 0.016
+ROOT_SPREAD_SCALE = 0.25
+LENGTH_MIN = 0.78
+LENGTH_MAX = 1.0
+RING_SEGMENTS = 6
+RING_SAMPLES = 17
+TIP_SAMPLE = 1.0
+
+# Maps an azimuth angle to the theta limit where the cap meets the hairline.
+# Azimuth wraps to 0..180 because left and right sides mirror. The table is
+# interpolated with smoothstep, then converted to polar angle on the fitted
+# cranium ellipsoid so the hairline lands at the requested Z height.
+def _theta_max(phi_degrees):
+    phi = abs(((phi_degrees + 180.0) % 360.0) - 180.0)
+    target_z = HAIR_Z_TABLE[-1][1]
+    for (start_phi, start_z), (end_phi, end_z) in zip(
+        HAIR_Z_TABLE, HAIR_Z_TABLE[1:]
+    ):
+        if phi <= end_phi:
+            t = smoothstep(start_phi, end_phi, phi)
+            target_z = start_z + (end_z - start_z) * t
+            break
+    cosine = max(
+        -0.999, min(0.999, (target_z - HAIR_CAP_CENTER[2]) / HAIR_CAP_RADII[2])
+    )
+    return acos(cosine)
+
+# Generates the cap surface from the pole down to the hairline. Each point
+# starts on the fitted cranium ellipsoid and steps outward along the radial
+# direction by an offset that is largest at the crown and shrinks to
+# HAIR_CAP_EDGE_OFFSET at the boundary. Tucking the boundary toward the scalp
+# keeps the hairline attached instead of reading as a floating visor.
+def _cap_point(phi, theta, ring_fraction):
+    sin_theta = sin(theta)
+    bx = HAIR_CAP_CENTER[0] + HAIR_CAP_RADII[0] * sin_theta * sin(phi)
+    by = HAIR_CAP_CENTER[1] - HAIR_CAP_RADII[1] * sin_theta * cos(phi)
+    bz = HAIR_CAP_CENTER[2] + HAIR_CAP_RADII[2] * cos(theta)
+    dx = bx - HAIR_CAP_CENTER[0]
+    dy = by - HAIR_CAP_CENTER[1]
+    dz = bz - HAIR_CAP_CENTER[2]
+    length = max(1e-6, sqrt(dx * dx + dy * dy + dz * dz))
+    extra = HAIR_CAP_EDGE_OFFSET + (
+        HAIR_CAP_CROWN_OFFSET - HAIR_CAP_EDGE_OFFSET
+    ) * ((1.0 - ring_fraction) ** 0.85)
+    return (
+        bx + dx / length * extra,
+        by + dy / length * extra,
+        bz + dz / length * extra,
+    )
+
+# Cap is an open dome with a smooth boundary. Solidify gives the back of the
+# shell thickness so it never looks paper-thin from below, and one Subdivision
+# level removes the low-poly ring facets without hiding the clean hairline.
+def _build_cap(collection, root, cap_material):
+    vertices = [_cap_point(0.0, 0.0, 0.0)]
+    for ring in range(1, HAIR_CAP_RINGS + 1):
+        ring_fraction = ring / HAIR_CAP_RINGS
+        for segment in range(HAIR_CAP_SEGMENTS):
+            phi = 2.0 * pi * segment / HAIR_CAP_SEGMENTS
+            theta = _theta_max(degrees(phi)) * ring_fraction
+            vertices.append(_cap_point(phi, theta, ring_fraction))
+
+    def index(ring, segment):
+        return 1 + (ring - 1) * HAIR_CAP_SEGMENTS + segment % HAIR_CAP_SEGMENTS
+
+    faces = []
+    for segment in range(HAIR_CAP_SEGMENTS):
+        faces.append((0, index(1, segment), index(1, segment + 1)))
+    for ring in range(1, HAIR_CAP_RINGS):
+        for segment in range(HAIR_CAP_SEGMENTS):
+            faces.append(
+                (
+                    index(ring, segment),
+                    index(ring + 1, segment),
+                    index(ring + 1, segment + 1),
+                    index(ring, segment + 1),
+                )
+            )
+
+    mesh = bpy.data.meshes.new(DATA_PREFIX + "HairCapMesh")
+    mesh.from_pydata(vertices, [], faces)
+    mesh.materials.append(cap_material)
+    for polygon in mesh.polygons:
         polygon.use_smooth = True
     mesh.update()
 
-    face_obj = bpy.data.objects.new("Face", mesh)
-    collection.objects.link(face_obj)
-    face_obj.parent = head
-    face_obj.matrix_parent_inverse = head_inverse
+    cap = bpy.data.objects.new(HAIR_CAP_NAME, mesh)
+    collection.objects.link(cap)
+    cap.parent = root
+    solidify = cap.modifiers.new("Thickness", "SOLIDIFY")
+    solidify.thickness = HAIR_CAP_THICKNESS
+    solidify.offset = -1.0
+    subdivision = cap.modifiers.new("Subdivision", "SUBSURF")
+    subdivision.levels = HAIR_CAP_SUBDIVISION
+    subdivision.render_levels = HAIR_CAP_SUBDIVISION
+    return cap
 
-    basis_coords = [Vector(co) for co in vertices]
-    face_obj.shape_key_add(name="Basis", from_mix=False)
-
-    # Key order preserves the existing contract: Blink, MouthOpen, Smile,
-    # Squint. Each builder returns only the vertices it changes, and
-    # add_shape_key fills the rest from Basis.
-    add_shape_key(
-        face_obj,
-        "Blink",
-        basis_coords,
-        build_blink_coords(basis_coords, eye_ranges),
+# Catmull-Rom interpolation through guide points. Compared with Blender's AUTO
+# Bezier handles this gives an analytic position and radius at any parameter
+# without instantiating curve datablocks, so hundreds of child strands can be
+# generated in a single Python pass.
+def _sample_guide(points, parameter):
+    count = len(points)
+    scaled = max(0.0, min(1.0, parameter)) * (count - 1)
+    segment = min(count - 2, int(scaled))
+    local_t = scaled - segment
+    p0 = Vector(points[max(0, segment - 1)][:3])
+    p1 = Vector(points[segment][:3])
+    p2 = Vector(points[segment + 1][:3])
+    p3 = Vector(points[min(count - 1, segment + 2)][:3])
+    t = local_t
+    t2 = t * t
+    t3 = t2 * t
+    position = 0.5 * (
+        (2.0 * p1)
+        + (-p0 + p2) * t
+        + (2.0 * p0 - 5.0 * p1 + 4.0 * p2 - p3) * t2
+        + (-p0 + 3.0 * p1 - 3.0 * p2 + p3) * t3
     )
-    add_shape_key(
-        face_obj,
-        "MouthOpen",
-        basis_coords,
-        build_mouth_open_coords(basis_coords, mouth_entries),
+    r0 = points[max(0, segment - 1)][3]
+    r1 = points[segment][3]
+    r2 = points[segment + 1][3]
+    r3 = points[min(count - 1, segment + 2)][3]
+    radius_factor = 0.5 * (
+        (2.0 * r1)
+        + (-r0 + r2) * t
+        + (2.0 * r0 - 5.0 * r1 + 4.0 * r2 - r3) * t2
+        + (-r0 + 3.0 * r1 - 3.0 * r2 + r3) * t3
     )
-    add_shape_key(
-        face_obj,
-        "Smile",
-        basis_coords,
-        build_smile_coords(basis_coords, mouth_entries),
-    )
-    add_shape_key(
-        face_obj,
-        "Squint",
-        basis_coords,
-        build_squint_coords(basis_coords, eye_ranges),
-    )
+    return position, max(0.0, radius_factor)
 
-    # Leave Basis active after generation so the first Render Preview or
-    # expression edit starts from the neutral face, not from the last key.
-    face_obj.active_shape_key_index = 0
-    return face_obj
+# A single broad lock follows its guide without random offsets. These low-profile
+# swept ribbons overlap into a readable hair mass; the child filaments below
+# only add finer flow marks instead of defining the outer silhouette.
+def _append_guide_lock(vertices, faces, points, guide_radius):
+    base_index = len(vertices)
+    centers = []
+    radii = []
+    for sample_index in range(RING_SAMPLES):
+        local_s = sample_index / RING_SAMPLES * (TIP_SAMPLE - 0.01)
+        center, radius_factor = _sample_guide(points, local_s)
+        centers.append(center)
+        radii.append(guide_radius * radius_factor)
 
-# Source: mascot.head.shell.antenna
-# Antenna follows the current mascot reference: a dark stem from the crown that
-# rises, leans toward viewer-left, and ends in a white ball. The root starts
-# inside the head top so the tube emerges cleanly instead of balancing on the
-# surface. Radius multipliers taper the stem slightly into the ball and round
-# the root, while fill caps close both ends of the tube mesh.
-ANTENNA_NAME = "Antenna"
-ANTENNA_BALL_NAME = "Antenna_Ball"
-ANTENNA_POINTS = (
-    (0.03, 0.00, 2.00, 0.95),
-    (0.06, -0.01, 2.20, 1.00),
-    (-0.05, -0.02, 2.41, 1.00),
-    (-0.26, -0.03, 2.50, 0.94),
-)
-ANTENNA_BEVEL_DEPTH = 0.036
-ANTENNA_BALL_CENTER = (-0.36, -0.03, 2.49)
-ANTENNA_BALL_RADII = (0.115, 0.115, 0.115)
-ANTENNA_BALL_SEGMENTS = 32
-ANTENNA_BALL_RINGS = 20
+    tip_center, _tip_factor = _sample_guide(points, TIP_SAMPLE)
+    for sample_index, center in enumerate(centers):
+        before = centers[max(0, sample_index - 1)]
+        after = tip_center if sample_index == RING_SAMPLES - 1 else centers[sample_index + 1]
+        tangent = after - before
+        if tangent.length < 1e-8:
+            tangent = Vector((0.0, 0.0, -1.0))
+        tangent.normalize()
+        width_axis = Vector((tangent.z, 0.0, -tangent.x))
+        if width_axis.length < 1e-5:
+            width_axis = Vector((1.0, 0.0, 0.0))
+        width_axis.normalize()
+        normal_axis = width_axis.cross(tangent).normalized()
+        radius = radii[sample_index]
+        for ring_index in range(RING_SEGMENTS):
+            angle = 2.0 * pi * ring_index / RING_SEGMENTS
+            offset = (
+                width_axis * (cos(angle) * radius)
+                + normal_axis * (sin(angle) * radius * GUIDE_LOCK_FLATTEN)
+            )
+            vertices.append(tuple(center + offset))
 
-# Both pieces parent to Head so tilting the head keeps antenna attached. The
-# curve bakes to a mesh at the origin, so the shared head_inverse keeps its
-# world-space control points exact after parenting; the ball is a centered
-# ellipsoid whose own origin is its pivot.
-def build_antenna(collection, head, head_inverse, ink_material, white_material):
-    stem = bake_bezier_tube(
-        collection,
-        ANTENNA_NAME,
-        ANTENNA_POINTS,
-        ANTENNA_BEVEL_DEPTH,
-        ink_material,
-    )
-    stem.parent = head
-    stem.matrix_parent_inverse = head_inverse
-
-    ball = make_ellipsoid_object(
-        collection,
-        ANTENNA_BALL_NAME,
-        ANTENNA_BALL_CENTER,
-        ANTENNA_BALL_RADII,
-        white_material,
-        segments=ANTENNA_BALL_SEGMENTS,
-        rings=ANTENNA_BALL_RINGS,
-    )
-    ball.parent = head
-    ball.matrix_parent_inverse = head_inverse
-    return stem, ball
-
-# Source: mascot.head.shell.ears
-# Round side ears sit mostly behind the head silhouette, overlapping the head
-# by roughly half their width so no seam opens at the join. Slightly flattened
-# in X, they read as soft discs rather than spheres. Names use viewer-left and
-# viewer-right so Ear_L matches the larger near ear in the 3/4 reference view.
-EAR_NAMES = ("Ear_L", "Ear_R")
-EAR_CENTER_X = 0.735
-EAR_CENTER_Y = -0.01
-EAR_CENTER_Z = 1.58
-EAR_RADII = (0.145, 0.175, 0.190)
-EAR_SEGMENTS = 32
-EAR_RINGS = 20
-
-# Ears are separate meshes under Head rather than welded geometry. They use the
-# same white material as the head, so the overlap disappears visually while
-# keeping the ear pivot independent for posing. The shared inverse cancels
-# Head's transform at creation time and lets the ears follow it afterwards.
-def build_ears(collection, head, head_inverse, white_material):
-    ears = []
-    for name, side in zip(EAR_NAMES, (-1.0, 1.0)):
-        ear = make_ellipsoid_object(
-            collection,
-            name,
-            (side * EAR_CENTER_X, EAR_CENTER_Y, EAR_CENTER_Z),
-            EAR_RADII,
-            white_material,
-            segments=EAR_SEGMENTS,
-            rings=EAR_RINGS,
+    tip_index = len(vertices)
+    vertices.append(tuple(tip_center))
+    for sample_index in range(RING_SAMPLES - 1):
+        for ring_index in range(RING_SEGMENTS):
+            a = base_index + sample_index * RING_SEGMENTS + ring_index
+            b = base_index + sample_index * RING_SEGMENTS + (ring_index + 1) % RING_SEGMENTS
+            faces.append(
+                (
+                    a,
+                    b,
+                    b + RING_SEGMENTS,
+                    a + RING_SEGMENTS,
+                )
+            )
+    last_ring = base_index + (RING_SAMPLES - 1) * RING_SEGMENTS
+    for ring_index in range(RING_SEGMENTS):
+        faces.append(
+            (
+                last_ring + ring_index,
+                last_ring + (ring_index + 1) % RING_SEGMENTS,
+                tip_index,
+            )
         )
-        ear.parent = head
-        ear.matrix_parent_inverse = head_inverse
-        ears.append(ear)
-    return ears
 
-# Source: mascot.head.shell.head
-# The head is a plain ellipsoid mesh parented to PetRoot. Face, ears and
-# antenna hang under this object, so moving or rotating Head carries every
-# facial feature together. Object origin is the head center, which makes that
-# pivot natural for tilting the head later.
-def build_head(collection, root, white_material):
-    head = make_ellipsoid_object(
-        collection,
-        HEAD_NAME,
-        HEAD_CENTER,
-        HEAD_RADII,
-        white_material,
-        segments=HEAD_SEGMENTS,
-        rings=HEAD_RINGS,
+# One child strand is a swept ribbon along a guide. The centreline is the guide
+# position plus smooth lateral offsets that grow toward the tip, so roots stay
+# together near the scalp while ends splay naturally. Rings use a six-point
+# elliptical section whose width vector lies in XZ (perpendicular to the
+# tangent) and whose thickness runs along the surface normal; the last ring
+# closes to a single tip vertex. Vertex and face data append directly into the
+# family's buffers, avoiding hundreds of temporary Blender objects.
+def _append_child_strand(vertices, faces, points, guide_radius, flatten, rng):
+    length_scale = rng.uniform(LENGTH_MIN, LENGTH_MAX)
+    offset_x = rng.uniform(-SPREAD_X, SPREAD_X)
+    offset_y = rng.uniform(-SPREAD_Y, SPREAD_Y)
+    wave_amp_x = rng.uniform(0.15, 0.5) * SPREAD_X
+    wave_amp_y = rng.uniform(0.15, 0.5) * SPREAD_Y
+    wave_freq_x = rng.uniform(0.6, 1.6)
+    wave_freq_y = rng.uniform(0.6, 1.6)
+    phase_x = rng.uniform(0.0, 2.0 * pi)
+    phase_y = rng.uniform(0.0, 2.0 * pi)
+    child_radius = guide_radius * rng.uniform(CHILD_RADIUS_RATIO_MIN, CHILD_RADIUS_RATIO_MAX)
+
+    def centreline(local_s):
+        guide_t = local_s * length_scale
+        position, radius_factor = _sample_guide(points, guide_t)
+        spread = ROOT_SPREAD_SCALE + (1.0 - ROOT_SPREAD_SCALE) * smoothstep(0.0, 1.0, local_s)
+        wave_x = wave_amp_x * sin(2.0 * pi * wave_freq_x * local_s + phase_x)
+        wave_y = wave_amp_y * sin(2.0 * pi * wave_freq_y * local_s + phase_y)
+        position.x += (offset_x + wave_x) * spread
+        position.y += (offset_y + wave_y) * spread
+        return position, radius_factor
+
+    base_index = len(vertices)
+    centres = []
+    radii = []
+    for sample_index in range(RING_SAMPLES):
+        local_s = sample_index / RING_SAMPLES * (TIP_SAMPLE - 0.01)
+        centre, radius_factor = centreline(local_s)
+        # Child radius follows the guide's root/tip taper plus its own soft
+        # root-to-tip profile, closing sharply at the tip.
+        own_profile = (0.58 + 0.42 * sin(pi * min(1.0, local_s * 1.3)) ** 0.8) * (
+            (1.0 - local_s**3) ** 0.55
+        )
+        radii.append(max(0.0005, child_radius * radius_factor * own_profile))
+        centres.append(centre)
+
+    tip_centre, tip_factor = centreline(1.0)
+    tip_index = base_index + RING_SAMPLES * RING_SEGMENTS
+
+    for sample_index in range(RING_SAMPLES):
+        before = centres[max(0, sample_index - 1)]
+        after = centres[min(RING_SAMPLES - 1, sample_index + 1)]
+        if sample_index == RING_SAMPLES - 1:
+            after = tip_centre
+        tangent = (after - before)
+        if tangent.length < 1e-8:
+            tangent = Vector((0.0, 0.0, -1.0))
+        tangent.normalize()
+        width_axis = Vector((tangent.z, 0.0, -tangent.x))
+        if width_axis.length < 1e-5:
+            width_axis = Vector((1.0, 0.0, 0.0))
+        width_axis.normalize()
+        normal_axis = width_axis.cross(tangent)
+        normal_axis.normalize()
+        radius = radii[sample_index]
+        for ring_index in range(RING_SEGMENTS):
+            angle = 2.0 * pi * ring_index / RING_SEGMENTS
+            offset = (
+                width_axis * (cos(angle) * radius)
+                + normal_axis * (sin(angle) * radius * flatten)
+            )
+            vertices.append(tuple(centres[sample_index] + offset))
+
+    vertices.append(tuple(tip_centre))
+    for sample_index in range(RING_SAMPLES - 1):
+        for ring_index in range(RING_SEGMENTS):
+            a = base_index + sample_index * RING_SEGMENTS + ring_index
+            b = base_index + sample_index * RING_SEGMENTS + (ring_index + 1) % RING_SEGMENTS
+            c = b + RING_SEGMENTS
+            d = a + RING_SEGMENTS
+            faces.append((a, b, c, d))
+    last_ring = base_index + (RING_SAMPLES - 1) * RING_SEGMENTS
+    for ring_index in range(RING_SEGMENTS):
+        a = last_ring + ring_index
+        b = last_ring + (ring_index + 1) % RING_SEGMENTS
+        faces.append((a, b, tip_index))
+
+# The cap is built first as a matte dark underlayer so any exposed scalp reads
+# as dense hair shadow rather than a shiny helmet. Every guide then spawns a
+# family of fine child strands sharing one sheen material so overlaps merge
+# visually. Random seeds derive from group and guide indices instead of global
+# randomness, so the hairstyle is identical on every run.
+def build_hair(collection, root, hair_material, cap_material):
+    cap = _build_cap(collection, root, cap_material)
+    grouped = {}
+    group_order = []
+    guide_seen = {}
+    for group_name, guide_radius, guide_flatten, points in HAIR_STRANDS:
+        if group_name not in grouped:
+            grouped[group_name] = ([], [])
+            group_order.append(group_name)
+        group_index = group_order.index(group_name)
+        guide_index = guide_seen.get(group_name, 0)
+        guide_seen[group_name] = guide_index + 1
+        vertices, faces = grouped[group_name]
+        _append_guide_lock(
+            vertices,
+            faces,
+            points,
+            guide_radius * GUIDE_LOCK_RADIUS_SCALE,
+        )
+        for child_index in range(CHILDREN_PER_GUIDE):
+            seed = (group_index + 1) * 100003 + guide_index * 1009 + child_index * 37 + 17
+            _append_child_strand(
+                vertices,
+                faces,
+                points,
+                guide_radius,
+                guide_flatten * CHILD_FLATTEN_RATIO,
+                Random(seed),
+            )
+
+    groups = []
+    for group_name in group_order:
+        vertices, faces = grouped[group_name]
+        mesh = bpy.data.meshes.new(DATA_PREFIX + group_name + "Mesh")
+        mesh.from_pydata(vertices, [], faces)
+        mesh.materials.append(hair_material)
+        for polygon in mesh.polygons:
+            polygon.use_smooth = True
+        mesh.update()
+        obj = bpy.data.objects.new(group_name, mesh)
+        collection.objects.link(obj)
+        obj.parent = root
+        groups.append(obj)
+    return cap, groups
+
+# Source: mascot.head.materials.eyes
+SCLERA_MATERIAL_NAME = "Mat_Eye_White"
+IRIS_MATERIAL_NAME = "Mat_Iris_Blue"
+GLINT_MATERIAL_NAME = "Mat_Eye_Glint"
+
+# Iris stops are linear RGB tuples ordered by normalized radius, because the
+# ramp is evaluated directly on shader color sockets after the sRGB-to-linear
+# palette conversion is no longer in the path. Center to edge: black pupil,
+# deep navy limbal ring around the pupil, rich blue body, bright mid iris,
+# darker navy edge, near-black limbal rim. The abrupt pupil step at 0.34 gives
+# a crisp round pupil without a separate pupil mesh.
+IRIS_RAMP_STOPS = (
+    (0.00, (0.002, 0.002, 0.003, 1.0)),
+    (0.33, (0.003, 0.003, 0.005, 1.0)),
+    (0.36, (0.015, 0.060, 0.240, 1.0)),
+    (0.52, (0.030, 0.190, 0.650, 1.0)),
+    (0.72, (0.080, 0.360, 0.920, 1.0)),
+    (0.88, (0.020, 0.110, 0.420, 1.0)),
+    (1.00, (0.003, 0.020, 0.060, 1.0)),
+)
+
+# Warm off-white sclera with a mid-strength coat. The eyeball is mostly hidden
+# inside the base head's lids, so the visible sliver needs a gentle gloss and
+# just enough coat to pick up the key light without competing with the iris.
+def make_sclera_material():
+    material = bpy.data.materials.new(DATA_PREFIX + SCLERA_MATERIAL_NAME)
+    material.use_nodes = True
+    bsdf = material.node_tree.nodes.get("Principled BSDF")
+    bsdf.inputs["Base Color"].default_value = hex_to_linear_rgba(COLOR_SCLERA)
+    bsdf.inputs["Roughness"].default_value = SCLERA_ROUGHNESS
+    bsdf.inputs["Coat Weight"].default_value = SCLERA_COAT_WEIGHT
+    bsdf.inputs["Coat Roughness"].default_value = SCLERA_COAT_ROUGHNESS
+    return material
+
+# Iris material evaluates a radial ColorRamp from Generated coordinates on the
+# curved iris cap disc. Generated X and Z span 0..1 across the disc, so
+# centering at 0.5 and doubling gives normalized radius 0 at center and 1 at
+# the rim. This keeps the pupil, blue gradient and limbal ring resolution
+# independent without a painted texture.
+def make_iris_material():
+    material = bpy.data.materials.new(DATA_PREFIX + IRIS_MATERIAL_NAME)
+    material.use_nodes = True
+    tree = material.node_tree
+    nodes = tree.nodes
+    links = tree.links
+    bsdf = nodes.get("Principled BSDF")
+    bsdf.inputs["Roughness"].default_value = IRIS_ROUGHNESS
+    bsdf.inputs["Coat Weight"].default_value = IRIS_COAT_WEIGHT
+    bsdf.inputs["Coat Roughness"].default_value = IRIS_COAT_ROUGHNESS
+
+    coords = nodes.new("ShaderNodeTexCoord")
+    separate = nodes.new("ShaderNodeSeparateXYZ")
+    links.new(coords.outputs["Generated"], separate.inputs[0])
+
+    def math(operation, value_a, value_b):
+        node = nodes.new("ShaderNodeMath")
+        node.operation = operation
+        for index, value in enumerate((value_a, value_b)):
+            if isinstance(value, (int, float)):
+                node.inputs[index].default_value = value
+            else:
+                links.new(value, node.inputs[index])
+        return node.outputs[0]
+
+    dx = math("MULTIPLY", math("SUBTRACT", separate.outputs["X"], 0.5), 2.0)
+    dz = math("MULTIPLY", math("SUBTRACT", separate.outputs["Z"], 0.5), 2.0)
+    combine = nodes.new("ShaderNodeCombineXYZ")
+    links.new(dx, combine.inputs["X"])
+    links.new(dz, combine.inputs["Z"])
+    length = nodes.new("ShaderNodeVectorMath")
+    length.operation = "LENGTH"
+    links.new(combine.outputs[0], length.inputs[0])
+
+    ramp = nodes.new("ShaderNodeValToRGB")
+    ramp.color_ramp.interpolation = "EASE"
+    elements = ramp.color_ramp.elements
+    elements[0].position = IRIS_RAMP_STOPS[0][0]
+    elements[0].color = IRIS_RAMP_STOPS[0][1]
+    elements[1].position = IRIS_RAMP_STOPS[-1][0]
+    elements[1].color = IRIS_RAMP_STOPS[-1][1]
+    for position, color in IRIS_RAMP_STOPS[1:-1]:
+        element = elements.new(position)
+        element.color = color
+    links.new(length.outputs["Value"], ramp.inputs[0])
+    links.new(ramp.outputs["Color"], bsdf.inputs["Base Color"])
+    return material
+
+# Small white glint sphere plus the iris/eye coats give the eye its lively
+# cartoon catchlight even when the light angle shifts.
+def make_glint_material():
+    material = bpy.data.materials.new(DATA_PREFIX + GLINT_MATERIAL_NAME)
+    material.use_nodes = True
+    bsdf = material.node_tree.nodes.get("Principled BSDF")
+    bsdf.inputs["Base Color"].default_value = (1.0, 1.0, 1.0, 1.0)
+    bsdf.inputs["Roughness"].default_value = GLINT_ROUGHNESS
+    return material
+
+# Source: mascot.head.materials.hair
+HAIR_MATERIAL_NAME = "Mat_Hair_Black"
+HAIR_CAP_MATERIAL_NAME = "Mat_Hair_Underlayer"
+
+# Underlayer finish differs from the visible strands on purpose: near-black,
+# high roughness and low specular absorb highlights so exposed cap areas read
+# as dense shadow between strand families instead of a smooth shiny shell.
+HAIR_CAP_COLOR = "#100E14"
+HAIR_CAP_HIGHLIGHT = "#211D26"
+HAIR_CAP_ROUGHNESS = 0.76
+HAIR_CAP_SPECULAR = 0.20
+HAIR_CAP_GRAIN_SCALE = 110.0
+HAIR_CAP_RAMP_SHADOW = 0.28
+HAIR_CAP_RAMP_LIGHT = 0.72
+HAIR_CAP_GRAIN_STRENGTH = 0.035
+HAIR_CAP_GRAIN_DISTANCE = 0.001
+
+# Hair uses a near-black base with moderate roughness and no clear coat. Earlier
+# glossy tests turned every tube into a hard white stripe; soft sheen with a
+# fine noise bump reads as many overlapping strands instead. The bump runs at
+# high scale on Object coordinates so each lock gets subtle strand grain
+# without UVs.
+HAIR_BUMP_SCALE = 140.0
+HAIR_BUMP_DETAIL = 2.0
+HAIR_BUMP_STRENGTH = 0.04
+HAIR_BUMP_DISTANCE = 0.0012
+
+# Builds the shared black hair material for the cap and every strand group.
+# Keeping one material means overlaps between cap, crown and curtains merge
+# into a single hairstyle rather than showing separate shading seams.
+def make_hair_material():
+    material = bpy.data.materials.new(DATA_PREFIX + HAIR_MATERIAL_NAME)
+    material.use_nodes = True
+    tree = material.node_tree
+    nodes = tree.nodes
+    links = tree.links
+    bsdf = nodes.get("Principled BSDF")
+
+    bsdf.inputs["Base Color"].default_value = hex_to_linear_rgba(COLOR_HAIR_BLACK)
+    bsdf.inputs["Roughness"].default_value = HAIR_ROUGHNESS
+    bsdf.inputs["Specular IOR Level"].default_value = HAIR_SPECULAR
+    bsdf.inputs["Coat Weight"].default_value = 0.0
+
+    coords = nodes.new("ShaderNodeTexCoord")
+    noise = nodes.new("ShaderNodeTexNoise")
+    noise.inputs["Scale"].default_value = HAIR_BUMP_SCALE
+    noise.inputs["Detail"].default_value = HAIR_BUMP_DETAIL
+    links.new(coords.outputs["Object"], noise.inputs["Vector"])
+
+    bump = nodes.new("ShaderNodeBump")
+    bump.inputs["Strength"].default_value = HAIR_BUMP_STRENGTH
+    bump.inputs["Distance"].default_value = HAIR_BUMP_DISTANCE
+    links.new(noise.outputs["Fac"], bump.inputs["Height"])
+    links.new(bump.outputs["Normal"], bsdf.inputs["Normal"])
+    return material
+
+# Separate matte underlayer material for Hair_Cap. Restrained noise variation
+# breaks up exposed shell patches without the artificial parallel ridges of a
+# wave texture, while the lower sheen keeps it behind the broad locks.
+def make_hair_cap_material():
+    material = bpy.data.materials.new(DATA_PREFIX + HAIR_CAP_MATERIAL_NAME)
+    material.use_nodes = True
+    tree = material.node_tree
+    nodes = tree.nodes
+    links = tree.links
+    bsdf = nodes.get("Principled BSDF")
+    bsdf.inputs["Roughness"].default_value = HAIR_CAP_ROUGHNESS
+    bsdf.inputs["Specular IOR Level"].default_value = HAIR_CAP_SPECULAR
+    bsdf.inputs["Coat Weight"].default_value = 0.0
+
+    coordinates = nodes.new("ShaderNodeTexCoord")
+    grain = nodes.new("ShaderNodeTexNoise")
+    grain.inputs["Scale"].default_value = HAIR_CAP_GRAIN_SCALE
+    grain.inputs["Detail"].default_value = 2.0
+    links.new(coordinates.outputs["Object"], grain.inputs["Vector"])
+    color_ramp = nodes.new("ShaderNodeValToRGB")
+    color_ramp.color_ramp.elements[0].position = HAIR_CAP_RAMP_SHADOW
+    color_ramp.color_ramp.elements[0].color = hex_to_linear_rgba(HAIR_CAP_COLOR)
+    color_ramp.color_ramp.elements[1].position = HAIR_CAP_RAMP_LIGHT
+    color_ramp.color_ramp.elements[1].color = hex_to_linear_rgba(HAIR_CAP_HIGHLIGHT)
+    links.new(grain.outputs["Fac"], color_ramp.inputs["Fac"])
+    links.new(color_ramp.outputs["Color"], bsdf.inputs["Base Color"])
+    bump = nodes.new("ShaderNodeBump")
+    bump.inputs["Strength"].default_value = HAIR_CAP_GRAIN_STRENGTH
+    bump.inputs["Distance"].default_value = HAIR_CAP_GRAIN_DISTANCE
+    links.new(grain.outputs["Fac"], bump.inputs["Height"])
+    links.new(bump.outputs["Normal"], bsdf.inputs["Normal"])
+    return material
+
+# Source: mascot.head.materials.skin
+SKIN_MATERIAL_NAME = "Mat_Skin_Makeup"
+
+# Analytic face-paint geometry. The masks use Object coordinates from the
+# normalized head cage, so they stay sharp at any resolution and need no UV
+# image. Values are in final portrait units: eye centers near (+/-0.0645,
+# 0.5146), brows above, crew-neck collar hugging the shoulder slope.
+SKIN_NOISE_SCALE = 14.0
+SKIN_NOISE_DETAIL = 3.0
+SKIN_RAMP_SHADOW = 0.30
+SKIN_RAMP_LIGHT = 0.78
+SKIN_BUMP_SCALE = 180.0
+SKIN_BUMP_STRENGTH = 0.06
+SKIN_BUMP_DISTANCE = 0.0016
+
+# Soft cheek flush: an elliptical Gaussian-like falloff centered over each
+# cheekbone, mixed in at low strength so the face reads warm and alive without
+# looking like painted circles. The front gate keeps it off the back of the head.
+BLUSH_CENTER_X = 0.135
+BLUSH_CENTER_Z = 0.437
+BLUSH_RADIUS_X = 0.072
+BLUSH_RADIUS_Z = 0.055
+BLUSH_STRENGTH = 0.30
+
+BROW_CENTER_X = 0.060
+BROW_CENTER_Z = 0.573
+BROW_CURVE = 0.022
+BROW_CURVE_SPAN = 0.045
+BROW_INNER_HEIGHT = 0.0090
+BROW_HEIGHT_LOSS = 0.0050
+
+LASH_EYE_X = 0.0645
+LASH_EYE_Z = 0.5146
+LASH_ARCH = 0.0115
+LASH_ARCH_SPAN = 0.033
+LASH_HALF_HEIGHT = 0.0046
+LASH_FADE_SPAN = 0.038
+LASH_WING_START = 0.026
+LASH_WING_RISE = 0.42
+LASH_WING_LENGTH = 0.030
+LASH_WING_THICKNESS = 0.0032
+
+CLOTH_TOP_Z = 0.198
+CLOTH_SLOPE_Z = 0.058
+CLOTH_EDGE_SOFTNESS = 0.004
+COLLAR_TRIM_OFFSET = 0.008
+COLLAR_TRIM_HALF_WIDTH = 0.006
+
+# Node helpers keep the procedural makeup readable. Each helper writes into
+# one existing graph and picks sockets by name and type because Blender's Mix
+# node exposes several same-named sockets for float, vector and color modes.
+def _socket(node, name, value, socket_type=None):
+    if isinstance(name, int):
+        target = node.inputs[name]
+        if isinstance(value, (int, float)):
+            target.default_value = value
+        else:
+            _link_into(node.id_data, value, target)
+        return target
+    for candidate in node.inputs:
+        if candidate.name == name and (
+            socket_type is None or candidate.type == socket_type
+        ):
+            if isinstance(value, (int, float)):
+                candidate.default_value = value
+            elif isinstance(value, tuple):
+                candidate.default_value = value
+            else:
+                _link_into(node.id_data, value, candidate)
+            return candidate
+    raise KeyError(name)
+
+# Routes a link through the node's tree so socket helpers can accept either a
+# constant or an upstream output without every call site branching on type.
+def _link_into(node_tree, source, target):
+    node_tree.links.new(source, target)
+
+# Color-mode Mix node: factor blends A into B and the RGBA output feeds the
+# next makeup layer in the chain.
+def _mix_color(node_tree, factor, color_a, color_b):
+    node = node_tree.nodes.new("ShaderNodeMix")
+    node.data_type = "RGBA"
+    node.blend_type = "MIX"
+    node.clamp_factor = True
+    _socket(node, "Factor", factor)
+    _socket(node, "A", color_a, "RGBA")
+    _socket(node, "B", color_b, "RGBA")
+    return next(sock for sock in node.outputs if sock.type == "RGBA")
+
+# Float-mode Mix node used to blend skin, lip, lash, cloth and trim roughness.
+def _mix_float(node_tree, factor, value_a, value_b):
+    node = node_tree.nodes.new("ShaderNodeMix")
+    node.data_type = "FLOAT"
+    node.clamp_factor = True
+    _socket(node, "Factor", factor)
+    _socket(node, "A", value_a, "VALUE")
+    _socket(node, "B", value_b, "VALUE")
+    return next(sock for sock in node.outputs if sock.type == "VALUE")
+
+# Scalar Math node wrapper: every mask expression is built from these so the
+# graph stays explicit and readable without hand-wiring socket names.
+def _math(node_tree, operation, value_a, value_b=None):
+    node = node_tree.nodes.new("ShaderNodeMath")
+    node.operation = operation
+    _socket(node, 0, value_a)
+    if value_b is not None:
+        _socket(node, 1, value_b)
+    return node.outputs[0]
+
+# Map Range in SMOOTHSTEP mode gives clamped soft mask edges in one node.
+def _smoothstep(node_tree, edge0, edge1, value):
+    node = node_tree.nodes.new("ShaderNodeMapRange")
+    node.interpolation_type = "SMOOTHSTEP"
+    node.clamp = True
+    _socket(node, "Value", value)
+    _socket(node, "From Min", edge0)
+    _socket(node, "From Max", edge1)
+    _socket(node, "To Min", 0.0)
+    _socket(node, "To Max", 1.0)
+    return node.outputs["Result"]
+
+# Combines the left and right eyeliner arc/wing masks for the shared lash mask.
+def _max(node_tree, value_a, value_b):
+    return _math(node_tree, "MAXIMUM", value_a, value_b)
+
+# Builds one ShaderNodeTree that paints skin, lips, brows, eyeliner and the
+# teal top directly from Object coordinates. Node masks beat vertex colors on
+# this cage because the 3k base vertices are too sparse for crisp lash lines;
+# evaluating analytic shapes per pixel keeps makeup smooth even at 4K.
+def make_skin_material():
+    material = bpy.data.materials.new(DATA_PREFIX + SKIN_MATERIAL_NAME)
+    material.use_nodes = True
+    tree = material.node_tree
+    nodes = tree.nodes
+    links = tree.links
+    bsdf = nodes.get("Principled BSDF")
+
+    coords = nodes.new("ShaderNodeTexCoord")
+    separate = nodes.new("ShaderNodeSeparateXYZ")
+    links.new(coords.outputs["Object"], separate.inputs[0])
+    x_value = separate.outputs["X"]
+    y_value = separate.outputs["Y"]
+    z_value = separate.outputs["Z"]
+    abs_x = _math(tree, "ABSOLUTE", x_value)
+
+    # Front-of-face gate keeps painted features from wrapping onto the back of
+    # the head where a flat X/Z projection would overlap them.
+    front = _math(tree, "SUBTRACT", 1.0, _smoothstep(tree, -0.14, -0.08, y_value))
+
+    # Lips: soft superellipse with slightly lifted corners.
+    x_norm = _math(tree, "DIVIDE", abs_x, LIP_X)
+    lip_center = _math(
+        tree, "ADD", LIP_CZ, _math(tree, "MULTIPLY", _math(tree, "MULTIPLY", x_norm, x_norm), 0.004)
     )
-    head.parent = root
-    return head
+    lip_z_norm = _math(
+        tree, "DIVIDE", _math(tree, "ABSOLUTE", _math(tree, "SUBTRACT", z_value, lip_center)), LIP_H
+    )
+    lip_shape = _math(
+        tree,
+        "SUBTRACT",
+        1.0,
+        _math(
+            tree,
+            "POWER",
+            _math(
+                tree,
+                "ADD",
+                _math(tree, "POWER", x_norm, 2.4),
+                _math(tree, "POWER", lip_z_norm, 2.2),
+            ),
+            1.0 / 2.2,
+        ),
+    )
+    lip_mask = _math(tree, "MULTIPLY", _smoothstep(tree, 0.03, 0.20, lip_shape), front)
+
+    # Brows: tapered arch above each eye, shaped by a quadratic center line.
+    brow_dx = _math(tree, "DIVIDE", _math(tree, "SUBTRACT", abs_x, BROW_CENTER_X), BROW_CURVE_SPAN)
+    brow_center = _math(
+        tree, "SUBTRACT", BROW_CENTER_Z, _math(tree, "MULTIPLY", _math(tree, "MULTIPLY", brow_dx, brow_dx), BROW_CURVE)
+    )
+    brow_height = _math(
+        tree,
+        "SUBTRACT",
+        BROW_INNER_HEIGHT,
+        _math(tree, "MULTIPLY", _smoothstep(tree, 0.030, 0.110, abs_x), BROW_HEIGHT_LOSS),
+    )
+    brow_band = _math(
+        tree,
+        "SUBTRACT",
+        1.0,
+        _smoothstep(
+            tree,
+            0.45,
+            1.0,
+            _math(tree, "DIVIDE", _math(tree, "ABSOLUTE", _math(tree, "SUBTRACT", z_value, brow_center)), brow_height),
+        ),
+    )
+    brow_fade = _math(
+        tree,
+        "MULTIPLY",
+        _smoothstep(tree, 0.012, 0.026, abs_x),
+        _math(tree, "SUBTRACT", 1.0, _smoothstep(tree, 0.100, 0.114, abs_x)),
+    )
+    brow_mask = _math(tree, "MULTIPLY", _math(tree, "MULTIPLY", brow_band, brow_fade), front)
+
+    # Eyeliner/lashes: upper lid arcs plus short upward outer wings.
+    lash_mask = None
+    for eye_x, outer in ((-LASH_EYE_X, -1.0), (LASH_EYE_X, 1.0)):
+        dx = _math(tree, "SUBTRACT", x_value, eye_x)
+        adx = _math(tree, "ABSOLUTE", dx)
+        dx_norm = _math(tree, "DIVIDE", dx, LASH_ARCH_SPAN)
+        line_z = _math(
+            tree, "ADD", LASH_EYE_Z, _math(tree, "MULTIPLY", _math(tree, "SUBTRACT", 1.0, _math(tree, "MULTIPLY", dx_norm, dx_norm)), LASH_ARCH)
+        )
+        half_height = _math(
+            tree,
+            "ADD",
+            _math(
+                tree,
+                "MULTIPLY",
+                _math(tree, "SUBTRACT", 1.0, _math(tree, "POWER", _math(tree, "DIVIDE", adx, LASH_FADE_SPAN), 1.5)),
+                LASH_HALF_HEIGHT,
+            ),
+            0.0012,
+        )
+        line_weight = _math(
+            tree,
+            "SUBTRACT",
+            1.0,
+            _smoothstep(
+                tree,
+                0.55,
+                1.0,
+                _math(tree, "DIVIDE", _math(tree, "ABSOLUTE", _math(tree, "SUBTRACT", z_value, line_z)), half_height),
+            ),
+        )
+        line_fade = _math(tree, "SUBTRACT", 1.0, _smoothstep(tree, 0.030, 0.038, adx))
+        arc_mask = _math(tree, "MULTIPLY", _math(tree, "MULTIPLY", line_weight, line_fade), front)
+
+        outward = _math(tree, "MULTIPLY", dx, outer)
+        wing_z = _math(
+            tree,
+            "ADD",
+            LASH_EYE_Z,
+            _math(tree, "ADD", LASH_ARCH, _math(tree, "MULTIPLY", _math(tree, "SUBTRACT", outward, LASH_WING_START), LASH_WING_RISE)),
+        )
+        wing_height = _math(
+            tree,
+            "ADD",
+            _math(
+                tree,
+                "MULTIPLY",
+                _math(
+                    tree,
+                    "SUBTRACT",
+                    1.0,
+                    _math(tree, "DIVIDE", _math(tree, "SUBTRACT", outward, LASH_WING_START), LASH_WING_LENGTH),
+                ),
+                LASH_WING_THICKNESS,
+            ),
+            0.0007,
+        )
+        wing_band = _math(
+            tree,
+            "SUBTRACT",
+            1.0,
+            _smoothstep(
+                tree,
+                0.5,
+                1.0,
+                _math(tree, "DIVIDE", _math(tree, "ABSOLUTE", _math(tree, "SUBTRACT", z_value, wing_z)), wing_height),
+            ),
+        )
+        wing_fade = _math(
+            tree,
+            "MULTIPLY",
+            _smoothstep(tree, 0.022, 0.030, outward),
+            _math(tree, "SUBTRACT", 1.0, _smoothstep(tree, 0.044, 0.056, outward)),
+        )
+        wing_mask = _math(tree, "MULTIPLY", _math(tree, "MULTIPLY", wing_band, wing_fade), front)
+        eye_lash = _max(tree, arc_mask, wing_mask)
+        lash_mask = eye_lash if lash_mask is None else _max(tree, lash_mask, eye_lash)
+
+    # Teal top with a gold collar line: crew neckline drops toward the shoulders.
+    collar_line = _math(
+        tree,
+        "SUBTRACT",
+        CLOTH_TOP_Z,
+        _math(tree, "MULTIPLY", _smoothstep(tree, 0.075, 0.270, abs_x), CLOTH_SLOPE_Z),
+    )
+    cloth_mask = _math(
+        tree,
+        "SUBTRACT",
+        1.0,
+        _smoothstep(
+            tree,
+            _math(tree, "SUBTRACT", collar_line, CLOTH_EDGE_SOFTNESS),
+            _math(tree, "ADD", collar_line, CLOTH_EDGE_SOFTNESS),
+            z_value,
+        ),
+    )
+    trim_mask = _math(
+        tree,
+        "MULTIPLY",
+        _math(
+            tree,
+            "SUBTRACT",
+            1.0,
+            _smoothstep(
+                tree,
+                0.002,
+                COLLAR_TRIM_HALF_WIDTH,
+                _math(
+                    tree,
+                    "ABSOLUTE",
+                    _math(tree, "SUBTRACT", z_value, _math(tree, "SUBTRACT", collar_line, COLLAR_TRIM_OFFSET)),
+                ),
+            ),
+        ),
+        cloth_mask,
+    )
+
+    # Skin tone: a low-frequency noise blends fair warm-brown tones so the
+    # complexion stays dimensional without washing out toward pale beige.
+    skin_noise = nodes.new("ShaderNodeTexNoise")
+    skin_noise.inputs["Scale"].default_value = SKIN_NOISE_SCALE
+    skin_noise.inputs["Detail"].default_value = SKIN_NOISE_DETAIL
+    links.new(coords.outputs["Object"], skin_noise.inputs["Vector"])
+    skin_ramp = nodes.new("ShaderNodeValToRGB")
+    skin_ramp.color_ramp.elements[0].position = SKIN_RAMP_SHADOW
+    skin_ramp.color_ramp.elements[0].color = hex_to_linear_rgba(COLOR_SKIN_SHADOW)
+    skin_ramp.color_ramp.elements[1].position = SKIN_RAMP_LIGHT
+    skin_ramp.color_ramp.elements[1].color = hex_to_linear_rgba(COLOR_SKIN_LIGHT)
+    links.new(skin_noise.outputs["Fac"], skin_ramp.inputs[0])
+
+    blush_x = _math(
+        tree,
+        "DIVIDE",
+        _math(tree, "SUBTRACT", abs_x, BLUSH_CENTER_X),
+        BLUSH_RADIUS_X,
+    )
+    blush_z = _math(
+        tree,
+        "DIVIDE",
+        _math(tree, "SUBTRACT", z_value, BLUSH_CENTER_Z),
+        BLUSH_RADIUS_Z,
+    )
+    blush_radius = _math(
+        tree,
+        "POWER",
+        _math(
+            tree,
+            "ADD",
+            _math(tree, "POWER", blush_x, 2.0),
+            _math(tree, "POWER", blush_z, 2.0),
+        ),
+        0.5,
+    )
+    blush_mask = _math(
+        tree,
+        "MULTIPLY",
+        _math(
+            tree,
+            "MULTIPLY",
+            _math(tree, "SUBTRACT", 1.0, _smoothstep(tree, 0.15, 1.0, blush_radius)),
+            front,
+        ),
+        BLUSH_STRENGTH,
+    )
+    skin_tone = _mix_color(
+        tree, blush_mask, skin_ramp.outputs["Color"], hex_to_linear_rgba(COLOR_SKIN_BLUSH)
+    )
+
+    base_color = _mix_color(tree, lip_mask, skin_tone, hex_to_linear_rgba(COLOR_LIP_BERRY))
+    base_color = _mix_color(tree, lash_mask, base_color, hex_to_linear_rgba(COLOR_LASH_BLACK))
+    base_color = _mix_color(tree, brow_mask, base_color, hex_to_linear_rgba(COLOR_BROW_BLACK))
+    base_color = _mix_color(tree, cloth_mask, base_color, hex_to_linear_rgba(COLOR_CLOTH_TEAL))
+    base_color = _mix_color(tree, trim_mask, base_color, hex_to_linear_rgba(COLOR_COLLAR_GOLD))
+    links.new(base_color, bsdf.inputs["Base Color"])
+
+    roughness = _mix_float(tree, lip_mask, SKIN_ROUGHNESS, LIP_ROUGHNESS)
+    roughness = _mix_float(tree, _max(tree, lash_mask, brow_mask), roughness, LASH_ROUGHNESS)
+    roughness = _mix_float(tree, cloth_mask, roughness, CLOTH_ROUGHNESS)
+    roughness = _mix_float(tree, trim_mask, roughness, COLLAR_ROUGHNESS)
+    links.new(roughness, bsdf.inputs["Roughness"])
+    _socket(bsdf, "Specular IOR Level", SKIN_SPECULAR)
+
+    # Fine procedural pores give the smooth mesh a hint of skin tooth without
+    # needing a texture map; the same bump also breaks up the top fabric.
+    bump_noise = nodes.new("ShaderNodeTexNoise")
+    bump_noise.inputs["Scale"].default_value = SKIN_BUMP_SCALE
+    bump_noise.inputs["Detail"].default_value = 2.0
+    links.new(coords.outputs["Object"], bump_noise.inputs["Vector"])
+    bump = nodes.new("ShaderNodeBump")
+    _socket(bump, "Strength", SKIN_BUMP_STRENGTH)
+    _socket(bump, "Distance", SKIN_BUMP_DISTANCE)
+    links.new(bump_noise.outputs["Fac"], bump.inputs["Height"])
+    links.new(bump.outputs["Normal"], bsdf.inputs["Normal"])
+
+    if bsdf.inputs.get("Subsurface Weight"):
+        _socket(bsdf, "Subsurface Weight", SKIN_SUBSURFACE_WEIGHT)
+        _socket(bsdf, "Subsurface Radius", (0.35, 0.14, 0.08))
+    return material
 
 # Source: mascot.scene.camera.portrait
 CAMERA_NAME = "Mascot_Camera"
 CAMERA_DATA_NAME = DATA_PREFIX + "CameraData"
 
-# The sketch is drawn in a gentle three-quarter view from the viewer's left,
-# so the near left ear and eye read larger. Orthographic projection keeps the
-# icon flat and sticker-like, while the -14 degree azimuth gives enough turn
-# to show the ear and antenna depth without turning the face away. The small
-# 8 degree downward tilt reveals the top of the head and lets the floor fill
-# the frame behind the character with no visible horizon.
-CAMERA_AZIMUTH_DEGREES = -14.0
-CAMERA_ELEVATION_DEGREES = 8.0
-CAMERA_DISTANCE = 10.0
-CAMERA_TARGET = (-0.02, 0.0, 1.30)
-CAMERA_ORTHO_SCALE = 3.0
-CAMERA_CLIP_START = 0.1
-CAMERA_CLIP_END = 60.0
+# Front-on portrait framing keeps both halves of the face equally visible while
+# the slight downward tilt still shows the crown and nose bridge. Ortho
+# projection preserves the character-sheet look without adding perspective
+# distortion to the jaw.
+CAMERA_AZIMUTH_DEGREES = 0.0
+CAMERA_ELEVATION_DEGREES = 3.0
+CAMERA_DISTANCE = 5.0
+CAMERA_TARGET = (0.0, 0.0, 0.46)
+CAMERA_ORTHO_SCALE = 0.90
+CAMERA_CLIP_START = 0.05
+CAMERA_CLIP_END = 20.0
 
-# Square 1080 output matches an app-icon export. Framing is controlled by the
-# orthographic scale, not the distance or resolution, so the character keeps
-# the same proportions at any output size.
+# Square 1080 output matches an app-icon and character-portrait export.
 RENDER_RESOLUTION_X = 1080
 RENDER_RESOLUTION_Y = 1080
 RENDER_PERCENTAGE = 100
 
-# AgX with medium-high contrast is available throughout Blender 4.x. A small
-# positive exposure lifts the off-white materials and near-white backdrop to
-# the bright, clean range of the reference while AgX rolls highlights off so
-# the head does not clip. The orange eyes and charcoal ink stay saturated.
+# AgX with medium-high contrast is available throughout Blender 4.x. Neutral
+# exposure preserves the calibrated skin ramp and lip depth while keeping the
+# brighter blue-gray backdrop from overpowering the black hair.
 VIEW_TRANSFORM = "AgX"
 VIEW_LOOK = "AgX - Medium High Contrast"
-VIEW_EXPOSURE = 0.10
+VIEW_EXPOSURE = 0.0
 
-# Camera position is derived from azimuth, elevation and distance so the view
-# can be retuned by changing one angle instead of hand-editing XYZ values.
-# Parenting to PetRoot keeps the camera locked to the whole icon rig, and
-# assigning scene.camera makes F12 render this view without extra setup.
-def create_icon_camera(scene, collection, root):
+# Camera position derives from azimuth, elevation and distance so composition
+# can be retuned from angles instead of hand-edited coordinates. Parenting to
+# MaeFemi keeps framing locked when the portrait rig is moved, and assigning
+# scene.camera makes F12 render this view immediately.
+def create_portrait_camera(scene, collection, root):
     camera_data = bpy.data.cameras.new(CAMERA_DATA_NAME)
     camera_data.type = "ORTHO"
     camera_data.ortho_scale = CAMERA_ORTHO_SCALE
@@ -783,12 +3301,12 @@ def create_icon_camera(scene, collection, root):
     return camera
 
 # Source: mascot.scene.cleanup.rebuild
-# The generator is meant to be run repeatedly while tuning proportions.
+# The generator is meant to be run repeatedly while tuning the portrait.
 # Removing only its own collection keeps unrelated scene objects untouched,
-# which now includes the generated floor, camera and lights as well as the
-# character meshes. Zero-user data with our prefix is cleared too: Blender
-# keeps orphan datablocks alive until purge, and without this a second run
-# would inherit .001 suffix names even though visible objects were replaced.
+# which includes the generated camera and lights as well as the head, eye and
+# hair meshes. Zero-user data with our prefix is cleared too: Blender keeps
+# orphan datablocks alive until purge, and without this a second run would
+# inherit .001 suffix names even though visible objects were replaced.
 def clear_previous_build():
     old_collection = bpy.data.collections.get(COLLECTION_NAME)
     if old_collection is not None:
@@ -855,24 +3373,23 @@ def clear_stock_startup_objects():
         bpy.data.objects.remove(obj, do_unlink=True)
 
 # Source: mascot.scene.lighting.lights
-# Studio setup for a white character: a warm key from upper front-left models
-# the head and torso and casts the soft floor shadow, a cool fill from the
-# right opens the shadow side, and a rear rim separates the white silhouette
-# from the pale backdrop. Disk shapes give round highlights on the glossy
-# orange eyes. Short labels are paired with the Mascot_ prefix below so object
-# and light-data names stay distinct.
+# Portrait lighting tuned for fair warm-brown skin, blue eyes and black hair. The
+# warm key from upper front-left shapes the face and adds eye catchlights; the
+# lower right fill opens the jaw shadow; the rear rim separates dark hair from
+# the slate backdrop. Disk shapes keep highlights round and soft. Energies are
+# much lower than a full-scene setup because this bust is only 0.74 units tall
+# and the lights sit about two units away.
 LIGHT_SPECS = (
-    ("KeyLight", (-3.2, -4.4, 5.2), 600.0, 4.0, (1.00, 0.96, 0.90)),
-    ("FillLight", (4.0, -2.8, 2.8), 240.0, 5.0, (0.84, 0.91, 1.00)),
-    ("RimLight", (2.2, 3.4, 4.4), 360.0, 3.5, (0.88, 0.92, 1.00)),
+    ("KeyLight", (-1.10, -1.80, 1.70), 120.0, 1.70, (1.00, 0.95, 0.90)),
+    ("FillLight", (1.50, -1.30, 0.90), 55.0, 2.00, (0.86, 0.92, 1.00)),
+    ("RimLight", (0.80, 1.40, 1.50), 130.0, 1.50, (0.90, 0.94, 1.00)),
 )
-LIGHT_TARGET = (0.0, 0.0, 1.25)
+LIGHT_TARGET = (0.0, 0.0, 0.455)
 
-# Every light is parented to PetRoot along with the character, floor and
-# camera, keeping one transform root for the whole icon rig. Moving PetRoot
-# therefore moves the stage with the mascot instead of changing the lighting
-# or framing. Prefixed light datablock names let rerun cleanup remove orphaned
-# lights without touching unrelated lights in the file.
+# Every light parents to MaeFemi along with the character and camera, giving
+# the portrait one transform root. Moving the root carries the studio with the
+# character and leaves light ratios unchanged. Prefixed light datablock names
+# let rerun cleanup remove orphaned lights without touching unrelated lights.
 def create_studio_lights(collection, root):
     target = Vector(LIGHT_TARGET)
     created = []
@@ -896,40 +3413,21 @@ def create_studio_lights(collection, root):
         created.append(light)
     return created
 
-# Source: mascot.shared.color.linear
-# Palette swatches are written as sRGB hex like CSS colors, but Blender shader
-# sockets expect scene-linear values. Converting in one place keeps the hex
-# constants predictable in both viewport and render.
-def srgb_channel_to_linear(value):
-    if value <= 0.04045:
-        return value / 12.92
-    return ((value + 0.055) / 1.055) ** 2.4
-
-# Kept separate from the channel conversion so palette code only deals with
-# hex strings while tests can still exercise the transfer curve directly.
-def hex_to_linear_rgba(hex_color):
-    digits = hex_color.lstrip("#")
-    channels = [int(digits[i : i + 2], 16) / 255.0 for i in (0, 2, 4)]
-    return tuple(srgb_channel_to_linear(c) for c in channels) + (1.0,)
-
 # Source: mascot.scene.lighting.world
 WORLD_NAME = DATA_PREFIX + "World"
 
-# The world is split by Light Path > Is Camera Ray. Lighting rays get a dim,
-# slightly cool ambient fill so shadow sides keep detail on the white body;
-# camera rays see the pale near-white backdrop from the sketch. Sharing one
-# bright value would wash out the head shading, and using one dim value would
-# leave the icon on dark grey.
-WORLD_AMBIENT_HEX = "#B7C3D5"
-WORLD_AMBIENT_STRENGTH = 0.45
-WORLD_BACKDROP_HEX = "#E9EEF6"
-WORLD_BACKDROP_STRENGTH = 1.55
+# World does two jobs, split by Light Path > Is Camera Ray. Lighting rays get
+# a dim slate ambient fill so the shadow side of the face and hair keeps
+# detail without flattening the key. Camera rays see a vertical slate-blue
+# gradient built from Window coordinates, bottom darker and top lighter, which
+# gives the portrait a studio backdrop without adding any geometry.
+WORLD_AMBIENT_STRENGTH = 0.34
+BACKDROP_STRENGTH = 0.85
 
-# Reuse the prefixed world instead of creating a new one on every run. Blender
-# keeps assigned world datablocks alive, so replacing it would leave the
-# previous one as Mascot_World.001 after the second run. Nodes are rebuilt from
-# scratch so an older world from a different icon revision cannot keep stale
-# links.
+# Reuse the prefixed world instead of creating a new one each run; Blender
+# keeps assigned world datablocks alive, so replacing it would leave
+# Mascot_World.001 behind. Nodes rebuild from a clean slate so older graph
+# versions cannot keep stale links.
 def configure_studio_world(scene):
     world = bpy.data.worlds.get(WORLD_NAME)
     if world is None:
@@ -942,42 +3440,56 @@ def configure_studio_world(scene):
     nodes.clear()
 
     light_path = nodes.new("ShaderNodeLightPath")
-    light_path.location = (-620, 160)
+    light_path.location = (-760, 180)
 
     ambient = nodes.new("ShaderNodeBackground")
-    ambient.location = (-420, 40)
     ambient.label = "Ambient Fill"
-    ambient.inputs["Color"].default_value = hex_to_linear_rgba(WORLD_AMBIENT_HEX)
+    ambient.location = (-480, 80)
+    ambient.inputs["Color"].default_value = hex_to_linear_rgba(COLOR_AMBIENT_TINT)
     ambient.inputs["Strength"].default_value = WORLD_AMBIENT_STRENGTH
 
+    coordinates = nodes.new("ShaderNodeTexCoord")
+    coordinates.location = (-760, -140)
+    separate = nodes.new("ShaderNodeSeparateXYZ")
+    separate.location = (-580, -140)
+    links.new(coordinates.outputs["Window"], separate.inputs["Vector"])
+
+    gradient = nodes.new("ShaderNodeValToRGB")
+    gradient.label = "Vertical Backdrop Gradient"
+    gradient.location = (-380, -140)
+    gradient.color_ramp.interpolation = "EASE"
+    gradient.color_ramp.elements[0].position = 0.0
+    gradient.color_ramp.elements[0].color = hex_to_linear_rgba(COLOR_BACKDROP_BOTTOM)
+    gradient.color_ramp.elements[1].position = 1.0
+    gradient.color_ramp.elements[1].color = hex_to_linear_rgba(COLOR_BACKDROP_TOP)
+    links.new(separate.outputs["Y"], gradient.inputs[0])
+
     backdrop = nodes.new("ShaderNodeBackground")
-    backdrop.location = (-420, -120)
-    backdrop.label = "Miss Backdrop"
-    backdrop.inputs["Color"].default_value = hex_to_linear_rgba(WORLD_BACKDROP_HEX)
-    backdrop.inputs["Strength"].default_value = WORLD_BACKDROP_STRENGTH
+    backdrop.label = "Camera Backdrop"
+    backdrop.location = (-120, -140)
+    backdrop.inputs["Strength"].default_value = BACKDROP_STRENGTH
+    links.new(gradient.outputs["Color"], backdrop.inputs["Color"])
 
-    # Mix Shader picks input 1 at factor 0 and input 2 at factor 1. Is Camera
-    # Ray is 1 only for camera rays, so the backdrop lands in the second slot
-    # and the ambient fill in the first.
+    # Factor 1 selects input 2. Is Camera Ray is 1 only for camera rays, so the
+    # gradient lands in the second slot while lights see the ambient fill.
     mix = nodes.new("ShaderNodeMixShader")
-    mix.location = (-160, 40)
-
-    output = nodes.new("ShaderNodeOutputWorld")
-    output.location = (60, 40)
-
+    mix.location = (120, 40)
     links.new(light_path.outputs["Is Camera Ray"], mix.inputs[0])
     links.new(ambient.outputs["Background"], mix.inputs[1])
     links.new(backdrop.outputs["Background"], mix.inputs[2])
+
+    output = nodes.new("ShaderNodeOutputWorld")
+    output.location = (320, 40)
     links.new(mix.outputs["Shader"], output.inputs["Surface"])
     return world
 
-# Source: mascot.scene.root.pet_root
-# PetRoot is created at the world origin, which is the character's ground pivot:
-# feet rest on z=0, so rotating the root tips the mascot about its feet instead
-# of its belly. Camera, lights and floor parent to the same root so moving it
-# moves the whole icon rig together. The display size is oversized on purpose
-# so the empty stays easy to click when large white meshes surround it.
-def create_pet_root(collection):
+# Source: mascot.scene.root.character_root
+# MaeFemi is created at the world origin, which is the base of the normalized
+# bust: the embedded head cage already has its bust cut at z=0. Camera, lights
+# and world setup stay centered on this origin and parent to MaeFemi, so moving
+# the root moves the entire portrait rig together. The display size stays
+# small because the portrait lives in sub-meter units.
+def create_character_root(collection):
     root = bpy.data.objects.new(ROOT_NAME, None)
     root.empty_display_type = "PLAIN_AXES"
     root.empty_display_size = ROOT_DISPLAY_SIZE
@@ -993,232 +3505,12 @@ def ensure_object_mode():
     if active is not None and active.mode != "OBJECT":
         bpy.ops.object.mode_set(mode="OBJECT")
 
-# Source: mascot.scene.stage.shadow
-SHADOW_NAME = "Mascot_Shadow"
-SHADOW_MATERIAL_NAME = "Mat_Shadow"
-
-# The reference grounds the mascot with a soft grey oval, not a physical floor.
-# A blob shadow keeps that look without a giant lit plane whose far side falls
-# off into a dark gradient under area lights. The disc is wider than the feet and
-# shifted toward the camera so the oval visibly spills around both soles
-# instead of hiding behind them and showing only as a thin strip between feet.
-SHADOW_CENTER = (-0.02, -0.10, 0.002)
-SHADOW_RADIUS_X = 0.72
-SHADOW_RADIUS_Y = 0.45
-SHADOW_SEGMENTS = 64
-SHADOW_INK_HEX = "#1A202B"
-SHADOW_CENTER_MASK = 0.46
-SHADOW_SOLID_RADIUS = 0.52
-
-# Radial alpha is computed in normalized ellipse space: Generated XY maps the
-# disc bounds to 0..1, so centering at 0.5 and doubling gives radius 0 at the
-# center and 1 at the ellipse edge. A three-stop ColorRamp holds the mask at
-# SHADOW_CENTER_MASK out to SHADOW_SOLID_RADIUS, then fades to zero at the rim.
-# A simple center-to-edge fade was invisible because the feet cover the opaque
-# middle, leaving only a faint strip between them; the solid plateau lets the
-# oval spill out around both soles like the sketch. The mask mixes a dark
-# emission shader over a Transparent BSDF, which keeps the shadow independent
-# of studio lights and avoids warm tinting from the key.
-def make_shadow_material():
-    material = bpy.data.materials.new(DATA_PREFIX + SHADOW_MATERIAL_NAME)
-    material.use_nodes = True
-    nodes = material.node_tree.nodes
-    links = material.node_tree.links
-    nodes.clear()
-
-    texture = nodes.new("ShaderNodeTexCoord")
-    texture.location = (-980, 60)
-    separate = nodes.new("ShaderNodeSeparateXYZ")
-    separate.location = (-800, 60)
-    links.new(texture.outputs["Generated"], separate.inputs["Vector"])
-
-    def centered_axis(axis_socket, y_location, x_location):
-        subtract = nodes.new("ShaderNodeMath")
-        subtract.operation = "SUBTRACT"
-        subtract.location = (x_location, y_location)
-        subtract.inputs[1].default_value = 0.5
-        links.new(axis_socket, subtract.inputs[0])
-
-        double = nodes.new("ShaderNodeMath")
-        double.operation = "MULTIPLY"
-        double.location = (x_location + 150, y_location)
-        double.inputs[1].default_value = 2.0
-        links.new(subtract.outputs[0], double.inputs[0])
-        return double.outputs[0]
-
-    x_radius = centered_axis(separate.outputs["X"], 140, -620)
-    y_radius = centered_axis(separate.outputs["Y"], -20, -620)
-
-    combine = nodes.new("ShaderNodeCombineXYZ")
-    combine.location = (-300, 60)
-    links.new(x_radius, combine.inputs["X"])
-    links.new(y_radius, combine.inputs["Y"])
-    combine.inputs["Z"].default_value = 0.0
-
-    length = nodes.new("ShaderNodeVectorMath")
-    length.operation = "LENGTH"
-    length.location = (-120, 60)
-    links.new(combine.outputs["Vector"], length.inputs[0])
-
-    mask = nodes.new("ShaderNodeValToRGB")
-    mask.location = (40, 110)
-    mask.label = "Soft Oval Falloff"
-    mask.color_ramp.interpolation = "EASE"
-    mask.color_ramp.elements[0].position = 0.0
-    mask.color_ramp.elements[0].color = (
-        SHADOW_CENTER_MASK,
-        SHADOW_CENTER_MASK,
-        SHADOW_CENTER_MASK,
-        1.0,
-    )
-    mask.color_ramp.elements[1].position = 1.0
-    mask.color_ramp.elements[1].color = (0.0, 0.0, 0.0, 1.0)
-    plateau = mask.color_ramp.elements.new(SHADOW_SOLID_RADIUS)
-    plateau.color = (
-        SHADOW_CENTER_MASK,
-        SHADOW_CENTER_MASK,
-        SHADOW_CENTER_MASK,
-        1.0,
-    )
-    links.new(length.outputs["Value"], mask.inputs[0])
-
-    transparent = nodes.new("ShaderNodeBsdfTransparent")
-    transparent.location = (40, -220)
-
-    emission = nodes.new("ShaderNodeEmission")
-    emission.location = (40, -340)
-    emission.inputs["Color"].default_value = hex_to_linear_rgba(SHADOW_INK_HEX)
-    emission.inputs["Strength"].default_value = 1.0
-
-    mix = nodes.new("ShaderNodeMixShader")
-    mix.location = (300, 40)
-    links.new(mask.outputs["Color"], mix.inputs[0])
-    links.new(transparent.outputs["BSDF"], mix.inputs[1])
-    links.new(emission.outputs["Emission"], mix.inputs[2])
-
-    output = nodes.new("ShaderNodeOutputMaterial")
-    output.location = (500, 40)
-    links.new(mix.outputs["Shader"], output.inputs["Surface"])
-
-    # EEVEE Next (4.2+) and 5.x use surface_render_method; 4.0 and 4.1 still
-    # use blend_method. Setting whichever exists keeps alpha blending working
-    # across Blender 4.x without a version-number branch.
-    if hasattr(material, "surface_render_method"):
-        material.surface_render_method = "BLENDED"
-    else:
-        material.blend_method = "BLEND"
-    if hasattr(material, "shadow_method"):
-        material.shadow_method = "NONE"
-    material.diffuse_color = hex_to_linear_rgba(SHADOW_INK_HEX)[:3] + (0.35,)
-    return material
-
-# A triangle-fan ellipse is enough because the material carries all the visual
-# softness. The disc stays parented to PetRoot so moving the icon rig keeps the
-# shadow under the feet, and its z offset of 0.002 clears the soles at z=0.
-def build_shadow(collection, root):
-    vertices = [(0.0, 0.0, 0.0)]
-    for segment in range(SHADOW_SEGMENTS):
-        angle = 2.0 * pi * segment / SHADOW_SEGMENTS
-        vertices.append(
-            (
-                SHADOW_RADIUS_X * cos(angle),
-                SHADOW_RADIUS_Y * sin(angle),
-                0.0,
-            )
-        )
-    faces = [
-        (0, 1 + segment, 1 + (segment + 1) % SHADOW_SEGMENTS)
-        for segment in range(SHADOW_SEGMENTS)
-    ]
-
-    mesh = bpy.data.meshes.new(DATA_PREFIX + "ShadowMesh")
-    mesh.from_pydata(vertices, [], faces)
-    mesh.materials.append(make_shadow_material())
-    mesh.update()
-
-    shadow = bpy.data.objects.new(SHADOW_NAME, mesh)
-    collection.objects.link(shadow)
-    shadow.location = SHADOW_CENTER
-    shadow.parent = root
-    return shadow
-
-# Source: mascot.shared.materials.principled
-# Blender 4.x renamed several Principled sockets from 3.x. Skipping a missing
-# socket keeps the generator working across point releases without hiding a
-# failed whole-material setup.
-def set_principled(bsdf, values):
-    for socket_name, value in values.items():
-        socket = bsdf.inputs.get(socket_name)
-        if socket is not None:
-            socket.default_value = value
-
-# Resolve the node by type instead of its display name because "Principled
-# BSDF" is localized when Blender runs in another UI language. Raising here is
-# intentional: a new material with no Principled node means the startup file
-# or Blender defaults changed, and silently skipping would produce grey parts.
-def find_principled(nodes):
-    for node in nodes:
-        if node.type == "BSDF_PRINCIPLED":
-            return node
-    raise RuntimeError("Default Principled BSDF node was not found")
-
-# Source: mascot.shared.materials.solid
-# Shared setup for every flat-color material. The transparent shadow blob owns
-# its own node graph under the stage piece; every character material differs
-# only in the finish values passed through extra_inputs. Base color uses the
-# same linear conversion as the viewport color so rendered and solid-view
-# versions of a part stay in agreement.
-def make_solid_material(name, hex_color, roughness, extra_inputs=None):
-    color = hex_to_linear_rgba(hex_color)
-    material = bpy.data.materials.new(DATA_PREFIX + name)
-    material.use_nodes = True
-    material.diffuse_color = color
-
-    bsdf = find_principled(material.node_tree.nodes)
-    values = {
-        "Base Color": color,
-        "Metallic": 0.0,
-        "Roughness": roughness,
-    }
-    if extra_inputs:
-        values.update(extra_inputs)
-    set_principled(bsdf, values)
-    return material
-
-# Source: mascot.shared.palette.finish
-# Warm white parts read as soft vinyl: moderate roughness with a light coat
-# catches broad highlights without looking wet. Eyes are much glossier and use
-# a strong coat for that bright cartoon catchlight. Ink features stay matte so
-# the smile and antenna stem do not out-shine the face. The shadow blob is a
-# shader-only stage material and carries its own constants.
-WHITE_ROUGHNESS = 0.46
-WHITE_SPECULAR = 0.35
-WHITE_COAT_WEIGHT = 0.12
-WHITE_COAT_ROUGHNESS = 0.28
-EYE_ROUGHNESS = 0.14
-EYE_SPECULAR = 0.60
-EYE_COAT_WEIGHT = 0.50
-EYE_COAT_ROUGHNESS = 0.06
-INK_ROUGHNESS = 0.44
-INK_SPECULAR = 0.30
-
-# Source: mascot.shared.palette.swatches
-# Palette follows the current mascot reference: warm white character parts,
-# orange-red eyes, and dark charcoal ink for the mouth and antenna stem. The
-# off-white keeps form shading visible on large rounded surfaces; pure #FFFFFF
-# would clip under the key light and flatten the head and torso. The backdrop
-# and shadow colors live with the world and shadow stage pieces because they
-# are not part of the character material set.
-COLOR_BODY_WHITE = "#EFEDE8"
-COLOR_EYE_ORANGE = "#FF4B1F"
-COLOR_INK_CHARCOAL = "#23272D"
-
 # Source: mascot.character.build
-# Build order matters: materials first, then Head and a view-layer update so
-# its world matrix is valid before deriving the parent inverse shared by Face,
-# ears and antenna. Body masses come next, then the stage. PetRoot is selected
-# last so the first viewport transform moves the whole icon rig rather than a
-# single facial feature.
+# Build order: clean the scene, create MaeFemi and the collection, then decode
+# the embedded base head and apply the skin/makeup shader. Eyes and hair are
+# separate meshes parented to the root, and the portrait stage is configured
+# last. Root is selected at the end so the first viewport transform moves the
+# whole rig rather than a single hair group.
 def build_mascot():
     ensure_object_mode()
     clear_stock_startup_objects()
@@ -1227,69 +3519,32 @@ def build_mascot():
     scene = bpy.context.scene
     collection = bpy.data.collections.new(COLLECTION_NAME)
     scene.collection.children.link(collection)
-    root = create_pet_root(collection)
+    root = create_character_root(collection)
 
-    white_material = make_solid_material(
-        "Mat_Body_White",
-        COLOR_BODY_WHITE,
-        WHITE_ROUGHNESS,
-        {
-            "Specular IOR Level": WHITE_SPECULAR,
-            "Coat Weight": WHITE_COAT_WEIGHT,
-            "Coat Roughness": WHITE_COAT_ROUGHNESS,
-        },
-    )
-    # Low roughness plus a half coat weight gives the orange eyes a wet
-    # catchlight that reads clearly against the satin white head.
-    eye_material = make_solid_material(
-        "Mat_Eye_Orange",
-        COLOR_EYE_ORANGE,
-        EYE_ROUGHNESS,
-        {
-            "Specular IOR Level": EYE_SPECULAR,
-            "Coat Weight": EYE_COAT_WEIGHT,
-            "Coat Roughness": EYE_COAT_ROUGHNESS,
-        },
-    )
-    ink_material = make_solid_material(
-        "Mat_Ink_Charcoal",
-        COLOR_INK_CHARCOAL,
-        INK_ROUGHNESS,
-        {"Specular IOR Level": INK_SPECULAR},
-    )
+    skin_material = make_skin_material()
+    hair_material = make_hair_material()
+    hair_cap_material = make_hair_cap_material()
+    sclera_material = make_sclera_material()
+    iris_material = make_iris_material()
+    glint_material = make_glint_material()
 
-    head = build_head(collection, root, white_material)
-    bpy.context.view_layer.update()
-    head_inverse = head.matrix_world.inverted()
+    build_head(collection, root, skin_material)
+    build_eyes(collection, root, sclera_material, iris_material, glint_material)
+    build_earrings(collection, root)
+    build_hair(collection, root, hair_material, hair_cap_material)
 
-    build_torso(collection, root, white_material)
-    build_legs(collection, root, white_material)
-    build_arms(collection, root, white_material)
-
-    # Everything attached to the head shares one inverse matrix computed after
-    # the head is in its final location. That keeps world-space mesh data exact
-    # now while still following any later Head move or tilt.
-    build_ears(collection, head, head_inverse, white_material)
-    build_antenna(collection, head, head_inverse, ink_material, white_material)
-    build_face(collection, head, head_inverse, eye_material, ink_material)
-
-    # The shadow blob is a shader-only stage disc, not a lit floor. It keeps
-    # the reference's soft grey oval under the feet while the world supplies
-    # a clean near-white backdrop.
-    build_shadow(collection, root)
     configure_studio_world(scene)
-    create_icon_camera(scene, collection, root)
+    create_portrait_camera(scene, collection, root)
     create_studio_lights(collection, root)
 
-    # Leaving PetRoot active means the first drag or rotate in the viewport
-    # moves the whole mascot instead of picking a random facial feature. The
-    # loop also clears the camera and lights linked just above.
+    # Sync the view layer after creating the stage so every newly linked object
+    # resolves before selection state is touched.
+    bpy.context.view_layer.update()
     for obj in bpy.context.view_layer.objects:
         obj.select_set(False)
     root.select_set(True)
     bpy.context.view_layer.objects.active = root
     bpy.context.view_layer.update()
-
     return root
 
 build_mascot()

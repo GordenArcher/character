@@ -5,11 +5,11 @@ from mascot.shared.materials.principled import find_principled, set_principled
 from mascot.shared.naming.identity import DATA_PREFIX
 
 
-# Shared setup for every flat-color material. The transparent shadow blob owns
-# its own node graph under the stage piece; every character material differs
-# only in the finish values passed through extra_inputs. Base color uses the
-# same linear conversion as the viewport color so rendered and solid-view
-# versions of a part stay in agreement.
+# Shared setup for flat-color materials such as sclera, glints and future
+# accessories. The painted skin and hair materials build richer custom node
+# graphs under head/materials; flat parts differ only in finish values passed
+# through extra_inputs. Base color uses the same linear conversion as the
+# viewport color so rendered and solid-view versions agree.
 def make_solid_material(name, hex_color, roughness, extra_inputs=None):
     color = hex_to_linear_rgba(hex_color)
     material = bpy.data.materials.new(DATA_PREFIX + name)

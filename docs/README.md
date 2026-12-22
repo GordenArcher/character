@@ -1,6 +1,6 @@
 # Docs
 
-Project documentation for PetRoot.
+Project documentation for MaeFemi.
 
 - `architecture/`: system maps, data flow and process boundaries.
 - `product/`: mascot behavior, interaction rules and privacy controls.

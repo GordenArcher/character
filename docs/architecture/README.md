@@ -1,6 +1,6 @@
 # Architecture
 
-System maps and data flow for PetRoot:
+System maps and data flow for MaeFemi:
 
 - desktop app shell and character runtime
 - microphone, playback and audio routing

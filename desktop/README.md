@@ -1,6 +1,6 @@
 # Desktop
 
-Desktop client for PetRoot: an always-on-top mascot that lives on your screen and talks with you.
+Desktop client for MaeFemi: an always-on-top mascot that lives on your screen and talks with you.
 
 ## Scope
 
