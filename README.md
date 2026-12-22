@@ -16,7 +16,8 @@ MaeFemi is a desktop companion that talks back, lip-syncs every word, and learns
 │   ├── checks/              # headless Blender scene validation
 │   └── dist/build_mascot.py # generated paste-ready script
 ├── desktop/
-│   └── README.md            # desktop client overview
+│   ├── README.md            # desktop client overview
+│   └── bridge/              # Go client for the local ML inference service
 ├── ml/
 │   └── README.md            # speech and talking pipeline overview
 ├── shared/
