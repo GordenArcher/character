@@ -26,6 +26,7 @@ desktop/build/
 desktop/release/
 desktop/dist/
 desktop/src-tauri/target/
+desktop/app/bin/
 
 # ML artifacts and private data. Small docs and configs stay tracked; weights,
 # run outputs, datasets and private voice recordings never enter git.

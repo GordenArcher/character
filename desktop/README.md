@@ -13,4 +13,4 @@ Desktop client for MaeFemi: an always-on-top mascot that lives on your screen an
 
 ## Integration
 
-The desktop client uses mascot assets generated under `mascot/` and calls the local ML inference service through the contracts in `shared/contracts/`. The Go client library lives in `desktop/bridge/` and handles envelope parsing, streamed PCM and viseme callbacks, profile selection, cancellation and WAV export. Microphone state and the active voice profile are visible in the UI, and saved recordings and voice profiles can be deleted by the user.
+The desktop client uses mascot assets generated under `mascot/` and calls the local ML inference service through the contracts in `shared/contracts/`. The Go client library lives in `desktop/bridge/` and handles envelope parsing, streamed PCM and viseme callbacks, profile selection, cancellation and WAV export. The macOS Wails shell lives in `desktop/app/` and connects the shell UI to that client. Microphone state and the active voice profile are visible in the UI, and saved recordings and voice profiles can be deleted by the user.

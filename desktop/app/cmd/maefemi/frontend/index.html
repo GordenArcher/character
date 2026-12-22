@@ -1,0 +1,53 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <link rel="stylesheet" href="/style.css">
+    <title>MaeFemi</title>
+</head>
+<body>
+<div class="shell">
+    <header class="header">
+        <div>
+            <h1>MaeFemi</h1>
+            <p class="eyebrow">Local voice companion</p>
+        </div>
+        <span id="connection-pill" class="pill" data-state="checking">Checking...</span>
+    </header>
+
+    <section class="panel">
+        <div class="field-header">
+            <label for="voice-select">Voice</label>
+            <button id="refresh-button" class="link-button" type="button">Refresh</button>
+        </div>
+        <select id="voice-select" disabled>
+            <option value="">Checking voices...</option>
+        </select>
+        <p id="profile-detail" class="meta">Waiting for the local voice service.</p>
+    </section>
+
+    <section class="panel">
+        <label for="text-input">Message</label>
+        <textarea id="text-input" maxlength="4000" rows="5" placeholder="Type something for MaeFemi to say..."></textarea>
+        <label class="toggle">
+            <input id="stream-toggle" type="checkbox">
+            <span>Low-latency synthesis</span>
+        </label>
+        <p class="hint">Quality-first is the default for clearer speech.</p>
+        <div class="actions">
+            <button id="stop-button" class="secondary" type="button" disabled>Stop</button>
+            <button id="speak-button" class="primary" type="button" disabled>Speak</button>
+        </div>
+    </section>
+
+    <section class="status-row">
+        <div id="status-spinner" class="spinner hidden" aria-hidden="true"></div>
+        <p id="status-text" class="status-text" role="status">Connecting to the local voice service...</p>
+    </section>
+
+    <audio id="audio-player" preload="auto"></audio>
+</div>
+<script type="module" src="/main.js"></script>
+</body>
+</html>
