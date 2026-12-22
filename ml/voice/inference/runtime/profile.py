@@ -10,6 +10,7 @@ PROCESSED_ROOT = PROJECT_ROOT / "ml" / "datasets" / "processed"
 PROFILE_ID = "mabel"
 PROFILE_LANGUAGE = "en"
 PROFILE_MODEL_VERSION = "gpt-sovits-v2Pro-finetuned"
+DEFAULT_REFERENCE_CLIP_NAME = f"{PROFILE_ID}_04.wav"
 DEFAULT_MANIFEST = (
     PROCESSED_ROOT / PROFILE_ID / "finetune_v2" / f"{PROFILE_ID}.list"
 )
@@ -78,7 +79,10 @@ def parse_manifest_row(line: str) -> ReferencePrompt:
 
 # Use the reviewed training clip as the prompt so its transcript remains local
 # and the service never accepts arbitrary reference-audio paths from requests.
-def load_reference_prompt(manifest_path: Path | str) -> ReferencePrompt:
+def load_reference_prompt(
+    manifest_path: Path | str,
+    reference_clip_name: str = DEFAULT_REFERENCE_CLIP_NAME,
+) -> ReferencePrompt:
     manifest_path = Path(manifest_path).expanduser().resolve()
     processed_root = PROCESSED_ROOT.resolve()
     # Resolve symlinks before the containment check so ignored data cannot
@@ -87,10 +91,14 @@ def load_reference_prompt(manifest_path: Path | str) -> ReferencePrompt:
         raise ValueError("Voice manifest must stay inside the ignored dataset folder")
     if not manifest_path.is_file():
         raise FileNotFoundError("Voice manifest is unavailable")
+    if not reference_clip_name or Path(reference_clip_name).name != reference_clip_name:
+        raise ValueError("Reference clip must be selected by a filename")
 
     for line in manifest_path.read_text(encoding="utf-8").splitlines():
         if line.strip():
             prompt = parse_manifest_row(line)
+            if prompt.audio_path.name != reference_clip_name:
+                continue
             audio_path = prompt.audio_path.expanduser().resolve()
             if (
                 not audio_path.is_relative_to(processed_root)
@@ -99,7 +107,7 @@ def load_reference_prompt(manifest_path: Path | str) -> ReferencePrompt:
                 raise ValueError("Voice reference clip is unavailable")
             return ReferencePrompt(audio_path, prompt.text)
 
-    raise ValueError("Voice manifest contains no reference clips")
+    raise FileNotFoundError("Configured voice reference clip is unavailable")
 
 
 # Resolve only local fine-tuned model assets; upstream accepts arbitrary paths

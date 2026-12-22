@@ -6,9 +6,11 @@ import unittest
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from types import SimpleNamespace
+from unittest.mock import patch
 
 from ml.voice.inference.runtime.profile import (
     _resolve_trainer_path,
+    load_reference_prompt,
     parse_manifest_row,
 )
 from ml.voice.inference.worker.protocol import (
@@ -94,6 +96,31 @@ class InferenceWorkerTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "does not match"):
             parse_manifest_row("/private/reference.wav|other|en|prompt")
 
+    def test_reference_loader_uses_the_reviewed_clip_name(self):
+        with TemporaryDirectory() as temporary_directory:
+            processed_root = Path(temporary_directory)
+            clip_directory = processed_root / "mabel" / "clips"
+            clip_directory.mkdir(parents=True)
+            first_clip = clip_directory / "mabel_01.wav"
+            selected_clip = clip_directory / "mabel_04.wav"
+            first_clip.touch()
+            selected_clip.touch()
+            manifest = processed_root / "mabel" / "mabel.list"
+            manifest.write_text(
+                f"{first_clip}|mabel|en|first prompt\n"
+                f"{selected_clip}|mabel|en|selected prompt\n",
+                encoding="utf-8",
+            )
+
+            with patch(
+                "ml.voice.inference.runtime.profile.PROCESSED_ROOT",
+                processed_root,
+            ):
+                prompt = load_reference_prompt(manifest, "mabel_04.wav")
+
+        self.assertEqual(prompt.audio_path.name, "mabel_04.wav")
+        self.assertEqual(prompt.text, "selected prompt")
+
     def test_worker_request_defaults_match_the_contract(self):
         request = parse_speech_request(
             {
@@ -105,7 +132,7 @@ class InferenceWorkerTests(unittest.TestCase):
         )
 
         self.assertEqual(request.language, "en")
-        self.assertTrue(request.stream)
+        self.assertFalse(request.stream)
 
     def test_worker_emits_started_audio_and_completed_events(self):
         engine = FakeEngine()

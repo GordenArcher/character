@@ -34,6 +34,9 @@ the v2Pro fine-tuned `mabel` checkpoints, text encoders, or reference clip are
 missing. There is no preset-voice fallback, and requests cannot provide model
 or audio paths.
 
+The local profile uses `mabel_04.wav` as its reviewed reference clip because it
+reduced audible artifacts in the initial comparison.
+
 ## API and worker protocol
 
 - `GET /health` reports worker readiness in the shared response envelope.
@@ -44,6 +47,11 @@ Audio events carry base64 PCM S16LE mono chunks with sample offsets. The Python
 worker suppresses upstream transcript output and emits no viseme events until
 a phoneme aligner is integrated. Go owns HTTP validation, request IDs, response
 envelopes, loopback binding, and worker lifecycle.
+
+The request's `stream` flag controls GPT-SoVITS synthesis, not the HTTP
+transport. It defaults to `false` for clarity; setting it to `true` opts into
+lower-latency synthesis, which may reduce speech quality. Both modes return the
+same NDJSON event stream.
 
 ## Tests
 

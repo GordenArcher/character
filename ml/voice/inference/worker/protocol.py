@@ -55,7 +55,7 @@ def parse_speech_request(payload: Any) -> WorkerSpeechRequest:
     ):
         raise ValueError("Invalid speech text")
 
-    stream = payload.get("stream", True)
+    stream = payload.get("stream", False)
     if not isinstance(stream, bool):
         raise ValueError("Invalid stream option")
 

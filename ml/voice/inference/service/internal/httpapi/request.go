@@ -91,7 +91,7 @@ func decodeSpeechRequest(
 			errors["language"] = []string{"Invalid language value."}
 		}
 	}
-	stream := true
+	stream := false
 	if len(raw.Stream) > 0 {
 		// The contract default applies only when stream is absent, not null.
 		if bytes.Equal(bytes.TrimSpace(raw.Stream), []byte("null")) {

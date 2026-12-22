@@ -147,7 +147,7 @@ func TestSpeechStreamsEventsAndAppliesContractDefaults(t *testing.T) {
 		t.Fatalf("expected one worker request, got %d", len(speechWorker.requests))
 	}
 	got := speechWorker.requests[0]
-	if got.Language != "en" || !got.Stream {
+	if got.Language != "en" || got.Stream {
 		t.Fatalf("unexpected default request values: %+v", got)
 	}
 	if strings.Join(speechWorker.eventTypes, ",") !=
